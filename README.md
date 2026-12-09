@@ -1,0 +1,163 @@
+# ccaccounts
+
+Run several Claude Code accounts **at the same time**, each signed in on its own, and choose what they share: one setup for your personal accounts, another for client work, and isolated accounts that share nothing.
+
+```
+claude           → your main account (~/.claude), never changed
+claude-work      → another account (~/.claude-work), its own sign-in
+claude-client-a  → ...
+```
+
+No more `/logout` → `/login`: every account has its own command, and they run side by side in different terminals.
+
+## How it works
+
+This is Anthropic's documented approach: give each account its own configuration folder and start Claude Code with `CLAUDE_CONFIG_DIR` pointing at it ([Authentication: multiple accounts](https://code.claude.com/docs/en/authentication)). The folder holds settings, history, `.claude.json` (MCP servers, account info) and the sign-in. On macOS the Keychain entry is keyed to the folder too (Claude Code **2.1.144+**).
+
+On top of that, `ccaccounts`:
+
+- writes a `claude-NAME` command for each account (in `~/.local/bin`),
+- puts accounts in **groups** and asks **what each account shares** with its group; shared items are symlinks,
+- **never shares account-bound content** (`skills/synced`, `plugins/synced`, synced from your claude.ai account),
+- links new skills and plugins of the group each time an account starts,
+- ships a **skill**, so you can ask Claude Code to manage accounts for you.
+
+## Groups
+
+| Group | Shares with | Shared setup lives in |
+|---|---|---|
+| `main` | your main account (`claude`) | `~/.claude` |
+| any name, e.g. `personal`, `clients` | only the other accounts in that group | `~/.claude-shared/GROUP` |
+| `none` | nothing (isolated) | — |
+
+For example, three personal accounts in `main`, two client accounts in `clients` and one isolated account:
+
+```bash
+ccaccounts add personal2 --group main --yes
+ccaccounts add personal3 --group main --yes
+ccaccounts add client-a  --group clients --no-seed --share settings,skills,claudemd
+ccaccounts add client-b  --group clients --share settings,skills,claudemd
+ccaccounts add sandbox   --group none
+```
+
+A new group can start empty (`--no-seed`) or with a copy of your main setup (`--seed`). Accounts never share across groups. `ccaccounts group NAME GROUP` moves an account to another group later.
+
+## Requirements
+
+- Claude Code **2.1.144** or later (`claude update`).
+- `bash` and `jq`. jq copies MCP servers and shows which email each account is signed in with; recent macOS ships it, and Homebrew installs it for you.
+
+## Install
+
+Pick one of these.
+
+**Homebrew**
+
+```bash
+brew install cafercangundogdu/tap/ccaccounts
+ccaccounts install-skill     # optional: let Claude Code manage accounts for you
+ccaccounts setup
+```
+
+**git**
+
+```bash
+git clone https://github.com/cafercangundogdu/ccaccounts.git ~/tools/ccaccounts
+~/tools/ccaccounts/install.sh    # installs the command and the skill, then starts the wizard
+```
+
+The wizard asks for an account name, its group and what it shares. Then, once per account:
+
+```bash
+claude-work             # type /login and sign in with that account
+```
+
+### Let Claude Code do it
+
+The `ccaccounts` skill lets you manage accounts in plain words from any Claude Code session: *"add a client-b account to the clients group, sharing only settings and skills"* or *"isolate the sandbox account"*. `install.sh` adds it, and `ccaccounts install-skill` adds it for a Homebrew install.
+
+The skill also ships as a plugin. The plugin brings only the skill, so install the command first (above):
+
+```text
+/plugin install multi-account --marketplace cafercangundogdu/ccaccounts
+```
+
+Use either the skill link or the plugin, not both; `ccaccounts doctor` tells you when you have both.
+
+## Update
+
+```bash
+ccaccounts update
+```
+
+It runs `git pull` or `brew upgrade` (whichever way you installed it), then refreshes your `claude-NAME` commands and the skill link. Your accounts, sign-ins and groups stay as they are. Plugin users also run `/plugin marketplace update multi-account-tools`. What changed: [CHANGELOG.md](CHANGELOG.md).
+
+## Uninstall
+
+```bash
+ccaccounts uninstall --all   # removes the skill link, the command (git install) and every claude-NAME command
+brew uninstall ccaccounts    # Homebrew install only
+```
+
+Account folders (`~/.claude-NAME`) and group folders (`~/.claude-shared`) are kept, and `~/.claude` is never touched. To delete an account's data as well, run `ccaccounts remove NAME --delete-data` before uninstalling.
+
+## What can be shared
+
+| Item | Recommended | What |
+|---|---|---|
+| `settings` | shared | `settings.json`: permissions (bypass mode included), hooks, model, theme, status line, enabled plugins |
+| `claudemd` | shared | Your personal `CLAUDE.md` |
+| `skills` | shared | Your own skills (`synced/` excluded) |
+| `agents`, `commands`, `hooks`, `rules`, `output-styles` | shared | Subagents, slash commands, hook scripts, rules, output styles |
+| `plugins` | shared | Installed plugins and marketplaces (`synced/` excluded) |
+| `keybindings` | shared | Keyboard shortcuts |
+| `mcp` | copied | User MCP servers are copied once (`.claude.json` also holds account data, so it cannot be linked); refresh with `sync-mcp` |
+| `memory` | **separate** | `projects/`: project memory and transcripts. Shared, work data reaches the other accounts |
+| `history` | **separate** | Prompt history |
+| `sessions` | **separate** | Experimental: shared, sessions may see each other through `ListAgents`/`SendMessage` |
+
+Change it later:
+
+```bash
+ccaccounts share work memory        # share (the account's own copy is backed up)
+ccaccounts unshare work settings    # stop sharing (the account keeps a copy)
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `setup` | Interactive wizard |
+| `add NAME [--group G\|main\|none] [--share a,b,…\|none] [--seed\|--no-seed] [--yes]` | Add an account (`--yes`: group main, recommended items) |
+| `list` | Accounts, groups, who each is signed in as, shared items |
+| `groups` | Groups and their members |
+| `group NAME GROUP\|main\|none` | Move an account to another group |
+| `share / unshare NAME ITEM…` | Change what an account shares |
+| `sync-mcp NAME [--from main\|ACCOUNT]` | Copy MCP servers again |
+| `doctor [--fix]` | Check, and repair links and commands |
+| `remove NAME [--delete-data]` | Remove the command; `--delete-data` also deletes the account folder (never `~/.claude` or group folders) |
+| `update` | Update ccaccounts (`git pull` or `brew upgrade`) |
+| `install-skill` / `uninstall-skill` | Add or remove the skill link in `~/.claude/skills` |
+| `uninstall [--all]` | Remove ccaccounts; `--all` also removes every `claude-NAME` command |
+
+## Good to know
+
+- **Shared means shared.** Sharing `settings` shares the permission mode too, bypass mode included.
+- **If a tool rewrites a shared file instead of writing through the link**, that item quietly stops being shared. `ccaccounts doctor` catches it.
+- **IDE extensions and the Claude Desktop Code tab** do not use these commands; they run as the main account.
+- **Claude Console sign-ins without an API key** are stored outside the config folder, so they are not kept apart; claude.ai (Pro/Max/Team/Enterprise) sign-ins are.
+- Run `/logout` in an account before deleting it, so its Keychain entry goes too.
+- Using several accounts to get around usage limits is against Anthropic's terms. This tool is for keeping accounts you legitimately have (personal, work, clients) apart.
+
+## Development
+
+```bash
+bash tests/test.sh            # throwaway HOME and a stand-in `claude`; your real setup is never touched
+scripts/release.sh 0.4.0      # after adding "## 0.4.0" to CHANGELOG.md: bump, tag, GitHub release, Homebrew formula
+```
+
+CI runs the tests and ShellCheck on every push.
+
+## License
+
+[MIT](LICENSE). Not affiliated with Anthropic.

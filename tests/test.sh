@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Runs ccaccounts against a throwaway HOME with a stand-in `claude`. Never touches your real setup.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+export HOME="$T/home" CCACCOUNTS_BIN="$T/home/.local/bin"; unset CLAUDE_CONFIG_DIR CCACCOUNTS_GROUPS CCACCOUNTS_MAIN || true
+mkdir -p "$HOME/.claude/skills/synced/acct-uuid/docx" "$HOME/.claude/skills/my-skill" "$HOME/.claude/plugins/synced" "$T/fakebin"
+printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > "$HOME/.claude/settings.json"
+printf '{"oauthAccount":{"emailAddress":"me@personal.test"},"mcpServers":{"fs":{"command":"x"}}}\n' > "$HOME/.claude.json"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo "2.1.337 (Claude Code)"; exit 0; }\necho "CFG=$CLAUDE_CONFIG_DIR"\n' > "$T/fakebin/claude"
+chmod +x "$T/fakebin/claude"
+ln -s "$ROOT/ccaccounts" "$T/fakebin/ccaccounts"     # the claude-NAME commands find ccaccounts on PATH
+export PATH="$T/fakebin:$CCACCOUNTS_BIN:$PATH"
+CA="$ROOT/ccaccounts"
+pass=0; fail() { echo "FAIL: $*"; exit 1; }; ok() { pass=$((pass+1)); }
+run() { "$CA" "$@" </dev/null >/dev/null 2>&1; }
+
+# --- group main (shares with ~/.claude)
+run add work --yes
+A="$HOME/.claude-work"
+[ "$(readlink "$A/settings.json")" = "$HOME/.claude/settings.json" ] && ok || fail "settings linked to main"
+[ -L "$A/skills/my-skill" ] && ok || fail "own skill linked"
+[ ! -e "$A/skills/synced" ] && ok || fail "synced skills must not be shared"
+[ ! -e "$A/plugins/synced" ] && ok || fail "synced plugins must not be shared"
+[ ! -e "$A/projects" ] && ok || fail "memory not shared by default"
+[ "$(jq -r '.mcpServers.fs.command' "$A/.claude.json")" = x ] && ok || fail "mcp copied"
+[ "$(jq -r '.oauthAccount // "none"' "$A/.claude.json")" = none ] && ok || fail "login must not be copied"
+[ "$("$CCACCOUNTS_BIN/claude-work")" = "CFG=$A" ] && ok || fail "wrapper sets CLAUDE_CONFIG_DIR"
+
+mkdir "$HOME/.claude/skills/new-skill"; "$CCACCOUNTS_BIN/claude-work" >/dev/null
+[ -L "$A/skills/new-skill" ] && ok || fail "new skill linked at start"
+rmdir "$HOME/.claude/skills/new-skill"; run relink work --quiet
+[ ! -L "$A/skills/new-skill" ] && ok || fail "stale link removed"
+
+run unshare work settings
+[ -f "$A/settings.json" ] && [ ! -L "$A/settings.json" ] && grep -q bypass "$A/settings.json" && ok || fail "unshare copies"
+run share work settings
+[ -L "$A/settings.json" ] && ls "$A"/settings.json.backup-* >/dev/null && ok || fail "share backs up own copy"
+
+# --- named groups
+run add p1 --group personal --seed --share settings,skills,claudemd
+run add p2 --group personal --share settings,skills
+G="$HOME/.claude-shared/personal"
+[ -f "$G/settings.json" ] && [ ! -L "$G/settings.json" ] && ok || fail "seeded group has its own settings copy"
+[ -d "$G/skills/my-skill" ] && [ ! -e "$G/skills/synced" ] && ok || fail "seed copies skills but not synced"
+[ "$(readlink "$HOME/.claude-p1/settings.json")" = "$G/settings.json" ] && [ "$(readlink "$HOME/.claude-p2/settings.json")" = "$G/settings.json" ] && ok || fail "group members share"
+echo '{"x":1}' > "$G/settings.json"; grep -q bypass "$HOME/.claude/settings.json" && ok || fail "group does not touch main"
+mkdir "$G/skills/group-skill"; run relink p2 --quiet
+[ -L "$HOME/.claude-p2/skills/group-skill" ] && [ ! -e "$A/skills/group-skill" ] && ok || fail "group skill only in group"
+
+run add c1 --group clients --no-seed --share settings
+[ -d "$HOME/.claude-shared/clients" ] && [ ! -e "$HOME/.claude-shared/clients/settings.json" ] && ok || fail "unseeded group starts empty"
+
+run add iso --group none
+iso_files=("$HOME/.claude-iso"/* "$HOME/.claude-iso"/.[!.]*); iso_n=0
+for f in "${iso_files[@]}"; do [ -e "$f" ] && [ "${f##*/}" != .ccaccounts.conf ] && iso_n=$((iso_n+1)); done
+[ "$iso_n" = 0 ] && ok || fail "isolated account has nothing linked"
+if run share iso settings; then fail "share on isolated account must fail"; else ok; fi
+
+# --- moving between groups
+run group p2 clients
+[ "$(readlink "$HOME/.claude-p2/settings.json")" = "$HOME/.claude-shared/clients/settings.json" ] && ok || fail "move relinks to new group"
+[ "$(jq -r .x "$HOME/.claude-shared/clients/settings.json")" = 1 ] && ok || fail "empty group adopts the moved account's copy"
+run group p2 none
+[ -f "$HOME/.claude-p2/settings.json" ] && [ ! -L "$HOME/.claude-p2/settings.json" ] && ok || fail "isolating keeps a copy"
+
+"$CA" list </dev/null > "$T/out"; grep -q '^p1 .*personal' "$T/out" && ok || fail "list shows group"
+"$CA" groups </dev/null > "$T/out"; grep -q 'personal.*claude-p1' "$T/out" && ok || fail "groups shows members"
+run doctor && ok || fail "doctor clean"
+rm "$A/settings.json"; echo '{}' > "$A/settings.json"
+if run doctor; then fail "doctor should see replaced symlink"; else ok; fi
+
+# --- removing
+run remove c1
+[ ! -e "$CCACCOUNTS_BIN/claude-c1" ] && [ -d "$HOME/.claude-c1" ] && ok || fail "remove keeps data"
+run remove c1 --delete-data || true            # no terminal: the typed confirmation is refused
+[ -d "$HOME/.claude-c1" ] && ok || fail "delete without a terminal must be refused"
+[ -f "$HOME/.claude/settings.json" ] && [ -d "$HOME/.claude/skills/my-skill" ] && [ -d "$G" ] && ok || fail "main and groups untouched"
+
+# --- skill, versions, update, uninstall
+run install-skill
+[ "$(readlink "$HOME/.claude/skills/ccaccounts")" = "$ROOT/plugin/skills/ccaccounts" ] && ok || fail "install-skill links the repo skill"
+run relink work --quiet || true; [ -L "$A/skills/ccaccounts" ] && ok || fail "main-group accounts get the skill"
+[ "$("$CA" version)" = "ccaccounts $(jq -r .version "$ROOT/plugin/.claude-plugin/plugin.json")" ] && ok || fail "script and plugin.json versions match"
+grep -q "^## $("$CA" version | cut -d' ' -f2)" "$ROOT/CHANGELOG.md" && ok || fail "CHANGELOG has a section for this version"
+grep -q 'command -v ccaccounts' "$CCACCOUNTS_BIN/claude-work" && ok || fail "wrapper finds ccaccounts on PATH"
+printf '#!/bin/sh\n# ccaccounts wrapper (account: work)\nexec claude "$@"\n' > "$CCACCOUNTS_BIN/claude-work"
+"$CA" doctor </dev/null > "$T/out" 2>&1 || true; grep -q 'older format' "$T/out" && ok || fail "doctor sees an old wrapper"
+run post-update 0.0.1
+grep -q 'command -v ccaccounts' "$CCACCOUNTS_BIN/claude-work" && ok || fail "post-update rewrites wrappers"
+
+# update from a git checkout: a clone of a throwaway origin
+git -c init.defaultBranch=main init -q "$T/origin"; cp -R "$ROOT/ccaccounts" "$ROOT/plugin" "$ROOT/CHANGELOG.md" "$T/origin/"
+GITC=(git -C "$T/origin" -c user.name=t -c user.email=t@t.test); "${GITC[@]}" add -A; "${GITC[@]}" commit -qm v1
+git clone -q "$T/origin" "$T/checkout"
+"$T/checkout/ccaccounts" update </dev/null > "$T/out" 2>&1; grep -q 'Already up to date' "$T/out" && ok || fail "update with nothing new"
+sed -i.bak 's/^VERSION=".*"/VERSION="9.9.9"/' "$T/origin/ccaccounts"; "${GITC[@]}" commit -qam v2
+"$T/checkout/ccaccounts" update </dev/null > "$T/out" 2>&1; grep -q -- '-> 9.9.9' "$T/out" && ok || fail "update pulls the new version"
+[ "$("$T/checkout/ccaccounts" version)" = "ccaccounts 9.9.9" ] && ok || fail "checkout is on the new version"
+
+run uninstall-skill
+[ ! -e "$HOME/.claude/skills/ccaccounts" ] && ok || fail "uninstall-skill removes the link"
+run uninstall --all
+[ ! -e "$CCACCOUNTS_BIN/claude-work" ] && [ -d "$A" ] && [ -f "$HOME/.claude/settings.json" ] && ok || fail "uninstall --all removes commands, keeps data"
+
+if run add 'Bad Name' --yes; then fail "bad name accepted"; else ok; fi
+if run add accounts --yes; then fail "reserved name accepted"; else ok; fi
+echo "ok: $pass checks passed"

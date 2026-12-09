@@ -1,0 +1,15 @@
+{
+  "name": "multi-account",
+  "version": "0.1.0",
+  "description": "Manage several Claude Code accounts (claude-NAME commands) and what they share, from inside Claude Code. Needs the ccaccounts CLI.",
+  "author": {
+    "name": "cafercangundogdu"
+  },
+  "homepage": "https://github.com/cafercangundogdu/ccaccounts",
+  "license": "MIT",
+  "keywords": [
+    "accounts",
+    "profiles",
+    "CLAUDE_CONFIG_DIR"
+  ]
+}

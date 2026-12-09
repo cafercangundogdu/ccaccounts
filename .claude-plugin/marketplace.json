@@ -1,0 +1,14 @@
+{
+  "name": "multi-account-tools",
+  "owner": {
+    "name": "cafercangundogdu"
+  },
+  "description": "ccaccounts: run several Claude Code accounts side by side and manage what they share.",
+  "plugins": [
+    {
+      "name": "multi-account",
+      "source": "./plugin",
+      "description": "Manage several Claude Code accounts and what they share, from inside Claude Code."
+    }
+  ]
+}

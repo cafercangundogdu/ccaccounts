@@ -1,0 +1,833 @@
+#!/usr/bin/env bash
+# ccaccounts: run several Claude Code accounts side by side, each signed in on its own,
+# sharing the parts of your setup you choose (settings, skills, CLAUDE.md, ...) within groups.
+#
+# How: every extra account gets its own config folder (~/.claude-NAME) and a command (claude-NAME)
+# that starts Claude Code with CLAUDE_CONFIG_DIR pointing at it, which is Anthropic's documented way
+# to stay signed in to several accounts. Shared items are symlinks into the account's group folder:
+#   group "main"  -> your main ~/.claude (the plain `claude` command)
+#   group "NAME"  -> ~/.claude-shared/NAME (shared only by the accounts in that group)
+#   group "none"  -> nothing is shared; the account is fully isolated
+#
+# Works with the macOS system bash (3.2). MIT License.
+set -euo pipefail
+
+VERSION="0.1.0"
+MAIN="${CCACCOUNTS_MAIN:-$HOME/.claude}"
+# Default ~/.claude keeps its state file beside the folder (~/.claude.json); a custom config folder keeps it inside.
+if [ "$MAIN" = "$HOME/.claude" ]; then MAIN_JSON="$HOME/.claude.json"; else MAIN_JSON="$MAIN/.claude.json"; fi
+GROUPS_DIR="${CCACCOUNTS_GROUPS:-$HOME/.claude-shared}"
+BIN_DIR="${CCACCOUNTS_BIN:-$HOME/.local/bin}"
+CONF_NAME=".ccaccounts.conf"
+WRAPPER_MARK="# ccaccounts wrapper"
+MIN_VERSION="2.1.144"   # first release with per-config-directory macOS Keychain entries
+RESERVED_NAMES="accounts shared code"
+# Where this script really lives: follow links (~/.local/bin/ccaccounts -> checkout, or
+# Homebrew's bin/ccaccounts -> Cellar/ccaccounts/VERSION/bin/ccaccounts).
+SELF="${BASH_SOURCE[0]}"
+for _ in 1 2 3 4 5 6 7 8; do
+  [ -L "$SELF" ] || break
+  _t="$(readlink "$SELF")"; case "$_t" in /*) SELF="$_t" ;; *) SELF="$(dirname "$SELF")/$_t" ;; esac
+done
+SELF="$(cd "$(dirname "$SELF")" && pwd -P)/$(basename "$SELF")"
+REPO_URL="https://github.com/cafercangundogdu/ccaccounts"
+PLUGIN_ID="multi-account"; MARKETPLACE_ID="multi-account-tools"
+
+if [ -t 1 ]; then B=$'\033[1m'; D=$'\033[2m'; G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; N=$'\033[0m'
+else B=""; D=""; G=""; Y=""; R=""; N=""; fi
+
+die()  { printf '%sccaccounts:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+say()  { printf '%s\n' "$*"; }
+warn() { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; }
+
+# ---------------------------------------------------------------------------------------------
+# What can be shared.  key|path inside the config folder|kind|recommended (y/n)|description
+#   file  : the account's file is a symlink to the group's file
+#   dir   : the account's folder is a symlink to the group's folder (everything inside is shared)
+#   merge : the account has its own folder; every entry of the group's folder is linked into it,
+#           except account-bound content (synced/). New entries are linked each time it starts.
+#   copy  : copied once (again with sync-mcp), never linked
+# ---------------------------------------------------------------------------------------------
+items() {
+  cat <<'EOF'
+settings|settings.json|file|y|settings.json: permissions (incl. bypass mode), hooks, model, theme, status line, enabled plugins
+claudemd|CLAUDE.md|file|y|Your personal instructions (CLAUDE.md, added to every session)
+skills|skills|merge|y|Your own skills (account-bound synced/ skills excluded)
+agents|agents|dir|y|Custom subagents
+commands|commands|dir|y|Custom slash commands
+hooks|hooks|dir|y|Hook scripts (the hook config itself lives in settings)
+rules|rules|dir|y|Rule files (rules/)
+output-styles|output-styles|dir|y|Output styles
+plugins|plugins|merge|y|Installed plugins and marketplaces (account-bound synced/ excluded)
+keybindings|keybindings.json|file|y|Keyboard shortcuts
+mcp|.claude.json:mcpServers|copy|y|Copy user MCP servers once (later: sync-mcp)
+memory|projects|dir|n|Project memory + conversation transcripts (--resume). Mixes work and personal
+history|history.jsonl|file|n|Prompt history (what the up arrow brings back)
+sessions|sessions|dir|n|EXPERIMENTAL: running-session list; cross-account ListAgents/SendMessage
+EOF
+}
+
+item_field() { # KEY FIELD(2..5)
+  items | awk -F'|' -v k="$1" -v f="$2" '$1 == k { print $f; found=1 } END { exit !found }'
+}
+item_keys() { items | cut -d'|' -f1; }
+is_item() { grep -qxF -- "$1" < <(item_keys); }
+recommended() { local k def out=""; while IFS='|' read -r k _ _ def _; do [ "$def" = y ] && out="$out $k"; done < <(items); printf '%s' "${out# }"; }
+
+# ---------------------------------------------------------------------------------------------
+# Installation: how ccaccounts was installed, where its skill files are
+# ---------------------------------------------------------------------------------------------
+install_kind() { # brew | git | other
+  case "$SELF" in */Cellar/ccaccounts/*) printf brew; return ;; esac
+  if [ -d "$(dirname "$SELF")/.git" ]; then printf git; else printf other; fi
+}
+brew_opt() { printf '%s/opt/ccaccounts' "${SELF%%/Cellar/ccaccounts/*}"; }  # stable across upgrades
+skill_src() {
+  if [ "$(install_kind)" = brew ]; then printf '%s/share/ccaccounts/skills/ccaccounts' "$(brew_opt)"
+  else printf '%s/plugin/skills/ccaccounts' "$(dirname "$SELF")"; fi
+}
+skill_dst() { printf '%s/skills/ccaccounts' "$MAIN"; }
+plugin_installed() { grep -qsF "\"$PLUGIN_ID@" "$MAIN/plugins/installed_plugins.json"; }
+
+# ---------------------------------------------------------------------------------------------
+# Accounts and groups
+# ---------------------------------------------------------------------------------------------
+check_name() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,29}$ ]] ||
+    die "names use lowercase letters, digits and '-' (e.g. work, client-a): '$1'"
+  [[ " $RESERVED_NAMES " != *" $1 "* ]] || die "'$1' is reserved; pick another name"
+}
+check_group() {
+  [ "$1" = main ] || [ "$1" = none ] || [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,29}$ ]] ||
+    die "group names use lowercase letters, digits and '-': '$1'"
+}
+acct_dir()  { printf '%s/.claude-%s' "$HOME" "$1"; }
+wrapper()   { printf '%s/claude-%s' "$BIN_DIR" "$1"; }
+conf_file() { printf '%s/%s' "$(acct_dir "$1")" "$CONF_NAME"; }
+is_account() { [ -f "$(conf_file "$1")" ]; }
+
+group_root() { # GROUP -> folder holding the group's shared setup
+  case "$1" in main) printf '%s' "$MAIN" ;; none) printf '' ;; *) printf '%s/%s' "$GROUPS_DIR" "$1" ;; esac
+}
+
+accounts() { # names of accounts made by this tool
+  local d
+  for d in "$HOME"/.claude-*; do
+    [ -f "$d/$CONF_NAME" ] || continue
+    printf '%s\n' "${d#"$HOME"/.claude-}"
+  done
+}
+
+conf_get() { sed -n "s/^$2=//p" "$(conf_file "$1")" 2>/dev/null | head -1; }
+shared_of() { conf_get "$1" shared; }
+group_of()  { local g; g="$(conf_get "$1" group)"; printf '%s' "${g:-main}"; }
+write_conf() { # NAME GROUP "KEYS"
+  {
+    printf '# ccaccounts %s. Do not edit by hand; use ccaccounts share/unshare/group.\n' "$VERSION"
+    printf 'group=%s\n' "$2"
+    printf 'shared=%s\n' "$3"
+  } > "$(conf_file "$1")"
+}
+
+members_of() { # GROUP -> account names, one per line
+  local n; while IFS= read -r n; do [ -n "$n" ] && [ "$(group_of "$n")" = "$1" ] && printf '%s\n' "$n"; done < <(accounts); return 0
+}
+known_groups() { # every group in use or with a folder, one per line
+  { printf 'main\n'
+    local n d; while IFS= read -r n; do [ -n "$n" ] && group_of "$n"; printf '\n'; done < <(accounts)
+    for d in "$GROUPS_DIR"/*; do [ -d "$d" ] && basename "$d"; done
+  } | grep -v '^$' | grep -vx none | awk '!seen[$0]++'
+}
+
+# Make a new group folder, optionally seeded with a copy of the main setup (never account-bound parts).
+create_group() { # GROUP SEED(0/1)
+  local root k path kind e
+  root="$(group_root "$1")"; [ ! -d "$root" ] || return 0
+  mkdir -p "$root"; chmod 700 "$root"
+  [ "$2" = 1 ] || return 0
+  for k in $(recommended); do
+    path="$(item_field "$k" 2)"; kind="$(item_field "$k" 3)"
+    case "$kind" in
+      file|dir) [ ! -e "$MAIN/$path" ] || cp -RL "$MAIN/$path" "$root/$path" ;;
+      merge) [ -d "$MAIN/$path" ] || continue; mkdir -p "$root/$path"
+             for e in "$MAIN/$path"/*; do
+               { [ -e "$e" ] || [ -L "$e" ]; } && [ "$(basename "$e")" != synced ] && cp -R "$e" "$root/$path/"
+             done ;;
+    esac
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------------------------
+# JSON helpers (jq if present, python3 otherwise)
+# ---------------------------------------------------------------------------------------------
+json_email() { # FILE -> email of the signed-in account, or nothing
+  [ -s "$1" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '.oauthAccount.emailAddress // empty' "$1" 2>/dev/null || true
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys
+try: print((json.load(open(sys.argv[1])).get("oauthAccount") or {}).get("emailAddress",""))
+except Exception: pass' "$1" 2>/dev/null || true
+  fi
+}
+
+mcp_count() { [ -s "$1" ] && command -v jq >/dev/null 2>&1 && jq '(.mcpServers // {}) | length' "$1" 2>/dev/null || echo 0; }
+
+merge_mcp() { # SRC.json DST.json: DST.mcpServers = SRC.mcpServers + DST.mcpServers (the account's own win)
+  local src="$1" dst="$2" tmp n
+  command -v jq >/dev/null 2>&1 || { warn "jq not found; MCP servers not copied"; return 0; }
+  n="$(mcp_count "$src")"
+  if [ "$n" = 0 ]; then say "  No user MCP servers to copy."; return 0; fi
+  [ -s "$dst" ] || printf '{}\n' > "$dst"
+  tmp="$(mktemp "$dst.XXXXXX")"
+  if jq --slurpfile m "$src" '.mcpServers = (($m[0].mcpServers // {}) + (.mcpServers // {}))' "$dst" > "$tmp"; then
+    chmod 600 "$tmp"; mv "$tmp" "$dst"
+    say "  Copied $n MCP server(s): $(jq -r '.mcpServers | keys | join(", ")' "$src")"
+  else rm -f "$tmp"; warn "could not copy MCP servers"; fi
+}
+
+mcp_source() { # NAME -> .claude.json to copy MCP servers from: main, or another account in the same group
+  local g n; g="$(group_of "$1")"
+  case "$g" in none) return 0 ;; main) printf '%s' "$MAIN_JSON"; return 0 ;; esac
+  while IFS= read -r n; do
+    [ -n "$n" ] && [ "$n" != "$1" ] || continue
+    if [ "$(mcp_count "$(acct_dir "$n")/.claude.json")" != 0 ]; then printf '%s' "$(acct_dir "$n")/.claude.json"; return 0; fi
+  done < <(members_of "$g")
+}
+
+# ---------------------------------------------------------------------------------------------
+# Linking
+# ---------------------------------------------------------------------------------------------
+points_to() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; }
+
+# Link one shared item into an account. Never deletes data: a real file or folder in the way is
+# left alone and reported (conflict), except an empty folder, which is replaced by the link.
+link_item() { # ACCOUNT_DIR GROUP_ROOT KEY QUIET(0/1) -> returns 1 on conflict
+  local acct="$1" root="$2" key="$3" quiet="${4:-0}" path kind src dst e base rc=0
+  path="$(item_field "$key" 2)"; kind="$(item_field "$key" 3)"
+  src="$root/$path"; dst="$acct/$path"
+  case "$kind" in
+    file|dir)
+      [ "$kind" = file ] || mkdir -p "$src"
+      if points_to "$dst" "$src"; then return 0; fi
+      if [ -L "$dst" ]; then rm -f "$dst"
+      elif [ -d "$dst" ] && [ -z "$(ls -A "$dst")" ]; then rmdir "$dst"
+      elif [ -e "$dst" ]; then
+        [ "$quiet" = 1 ] || warn "$key: $dst is a real file or folder; left it alone (see: ccaccounts doctor)"
+        return 1
+      fi
+      ln -s "$src" "$dst" ;;
+    merge)
+      mkdir -p "$src"
+      if [ -L "$dst" ]; then rm -f "$dst"; fi
+      mkdir -p "$dst"
+      for e in "$src"/* ; do
+        [ -e "$e" ] || [ -L "$e" ] || continue
+        base="$(basename "$e")"
+        [ "$base" != synced ] || continue                # account-bound content synced from claude.ai
+        if points_to "$dst/$base" "$e"; then continue; fi
+        if [ -e "$dst/$base" ] || [ -L "$dst/$base" ]; then rc=1; continue; fi   # the account's own copy wins
+        ln -s "$e" "$dst/$base"
+      done
+      for e in "$dst"/* ; do                             # drop links to entries removed from the group
+        [ -L "$e" ] || continue
+        case "$(readlink "$e")" in "$src"/*) [ -e "$e" ] || rm -f "$e" ;; esac
+      done
+      return "$rc" ;;
+    copy) : ;;
+  esac
+}
+
+# Stop sharing: the account keeps a copy of what it shared, as its own.
+unlink_item() { # ACCOUNT_DIR GROUP_ROOT KEY
+  local acct="$1" root="$2" key="$3" path kind src dst e t
+  path="$(item_field "$key" 2)"; kind="$(item_field "$key" 3)"
+  src="$root/$path"; dst="$acct/$path"
+  case "$kind" in
+    file|dir)
+      points_to "$dst" "$src" || return 0
+      rm -f "$dst"
+      if [ -e "$src" ]; then cp -RL "$src" "$dst"; fi ;;
+    merge)
+      [ -d "$dst" ] || return 0
+      for e in "$dst"/* ; do
+        [ -L "$e" ] || continue
+        t="$(readlink "$e")"
+        case "$t" in "$src"/*) rm -f "$e"; [ ! -e "$t" ] || cp -RL "$t" "$e" ;; esac
+      done ;;
+    copy) : ;;
+  esac
+}
+
+relink() { # NAME QUIET
+  local name="$1" quiet="${2:-0}" k acct root bad=0
+  acct="$(acct_dir "$name")"; root="$(group_root "$(group_of "$name")")"
+  [ -n "$root" ] || return 0
+  for k in $(shared_of "$name"); do
+    is_item "$k" || continue
+    link_item "$acct" "$root" "$k" "$quiet" || bad=1
+  done
+  return "$bad"
+}
+
+write_wrapper() { # NAME
+  local w; w="$(wrapper "$1")"
+  mkdir -p "$BIN_DIR"
+  cat > "$w" <<EOF
+#!/bin/sh
+$WRAPPER_MARK (account: $1)
+# Starts Claude Code signed in as the "$1" account. Made by ccaccounts ($REPO_URL).
+export CLAUDE_CONFIG_DIR="\$HOME/.claude-$1"
+if command -v ccaccounts >/dev/null 2>&1; then ccaccounts relink "$1" --quiet >/dev/null 2>&1 || true; fi
+exec claude "\$@"
+EOF
+  chmod +x "$w"
+}
+is_our_wrapper() { [ -f "$1" ] && grep -qF "$WRAPPER_MARK" "$1"; }
+wrapper_current() { grep -qF 'command -v ccaccounts' "$1" 2>/dev/null; }
+
+# ---------------------------------------------------------------------------------------------
+# Prompts (read from the terminal even when stdin is a pipe)
+# ---------------------------------------------------------------------------------------------
+# Without a terminal (CI, or Claude running the command for you) every question takes its default
+# answer, and confirmations that need the name typed are refused.
+if { : > /dev/tty; } 2>/dev/null; then TTY=/dev/tty; NO_TTY=0; else TTY=/dev/null; NO_TTY=1; fi
+ask() { # QUESTION DEFAULT -> answer
+  local a=""
+  if [ "$NO_TTY" = 0 ]; then printf '%s ' "$1" > "$TTY"; IFS= read -r a < "$TTY" || a=""; fi
+  printf '%s' "${a:-$2}"
+}
+ask_yn() { # QUESTION DEFAULT(y/n) -> exit status
+  local hint a; [ "$2" = y ] && hint="[Y/n]" || hint="[y/N]"
+  while true; do
+    a="$(ask "$1 $hint" "$2")"
+    case "$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')" in
+      y|yes) return 0 ;; n|no) return 1 ;;
+      *) printf '  y (yes) or n (no)\n' > "$TTY" ;;
+    esac
+  done
+}
+
+print_items_table() {
+  local k p kind def desc mark
+  printf '  %-14s %-12s %s\n' "ITEM" "RECOMMENDED" "WHAT"
+  while IFS='|' read -r k p kind def desc; do
+    [ "$def" = y ] && mark="${G}shared${N}      " || mark="${Y}separate${N}    "
+    printf '  %-14s %s %s\n' "$k" "$mark" "$desc"
+  done < <(items)
+}
+
+print_groups() {
+  local g m cmds
+  while IFS= read -r g; do
+    [ -n "$g" ] || continue
+    m="$(members_of "$g" | tr '\n' ' ')"; cmds=""
+    for n in $m; do cmds="${cmds}claude-$n "; done
+    if [ "$g" = main ]; then printf '  %-12s %s\n' main "claude ${cmds}${D}(shares with ~/.claude)${N}"
+    else printf '  %-12s %s\n' "$g" "${cmds}${D}($(group_root "$g" | sed "s|^$HOME|~|"))${N}"; fi
+  done < <(known_groups)
+  printf '  %-12s %s\n' none "${D}isolated: shares nothing${N}"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------------------------
+version_ge() { # A B -> A >= B
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" = "$2" ]
+}
+
+preflight() {
+  command -v claude >/dev/null 2>&1 || die "'claude' not found. Install Claude Code first: https://code.claude.com"
+  local v; v="$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+  if [ -n "$v" ] && ! version_ge "$v" "$MIN_VERSION" && [ "$(uname -s)" = Darwin ]; then
+    warn "Claude Code $v is too old: on macOS, sign-ins are kept apart only from $MIN_VERSION on. Run 'claude update'."
+  fi
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    warn "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR is set in your shell. The main account is $MAIN; change it with CCACCOUNTS_MAIN if needed."
+  fi
+}
+
+# Ask which group an account joins. Prints the group name.
+choose_group() { # NAME
+  local g
+  say "" > "$TTY"
+  say "${B}Which group should '$1' join?${N} Accounts in a group share one setup; groups never share with each other." > "$TTY"
+  print_groups > "$TTY"
+  say "  ${D}Type an existing group, a new group name to create one, or 'none'.${N}" > "$TTY"
+  while true; do
+    g="$(ask "Group [main]:" main)"; g="$(printf '%s' "$g" | tr '[:upper:]' '[:lower:]' | tr ' _' '--')"
+    ( check_group "$g" ) 2>/dev/null && break
+    say "  lowercase letters, digits and '-' only" > "$TTY"
+  done
+  printf '%s' "$g"
+}
+
+cmd_add() {
+  local name="" yes=0 share_arg="" group="" seed="" k def desc chosen="" acct root new_group=0 extra=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -y|--yes|--defaults) yes=1 ;;
+      --share) shift; share_arg="${1:-}"; [ -n "$share_arg" ] || die "--share takes a list, e.g. --share settings,skills" ;;
+      --share=*) share_arg="${1#--share=}" ;;
+      --group) shift; group="${1:-}"; [ -n "$group" ] || die "--group takes a group name, main or none" ;;
+      --group=*) group="${1#--group=}" ;;
+      --seed) seed=1 ;;
+      --no-seed) seed=0 ;;
+      -*) die "unknown option: $1" ;;
+      *) [ -z "$name" ] || die "one account at a time"; name="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: ccaccounts add NAME [--group G|main|none] [--share a,b,...|none] [--yes]"
+  check_name "$name"
+  preflight
+  acct="$(acct_dir "$name")"
+  is_account "$name" && die "'$name' already exists (ccaccounts list)"
+  [ ! -e "$acct" ] || die "$acct already exists but was not made by this tool; pick another name"
+  if [ -e "$(wrapper "$name")" ] && ! is_our_wrapper "$(wrapper "$name")"; then die "$(wrapper "$name") already exists"; fi
+  if command -v "claude-$name" >/dev/null 2>&1 && ! is_our_wrapper "$(command -v "claude-$name")"; then
+    die "another command is called 'claude-$name' ($(command -v "claude-$name")); pick another name"
+  fi
+
+  # 1. group
+  if [ -z "$group" ]; then
+    if [ "$yes" = 1 ] || [ -n "$share_arg" ]; then group=main; else group="$(choose_group "$name")"; fi
+  fi
+  check_group "$group"
+  root="$(group_root "$group")"
+  if [ "$group" != main ] && [ "$group" != none ] && [ ! -d "$root" ]; then
+    new_group=1
+    if [ -z "$seed" ]; then
+      if [ "$yes" = 1 ]; then seed=0
+      else
+        say ""
+        say "New group '${B}$group${N}' will keep its shared setup in ${root/#$HOME/~}."
+        if ask_yn "Start it with a copy of your main setup (settings, CLAUDE.md, skills, plugins, ...)?" y; then seed=1; else seed=0; fi
+      fi
+    fi
+  fi
+
+  # 2. items
+  if [ "$group" = none ]; then
+    chosen=""
+  elif [ -n "$share_arg" ]; then
+    for k in $(printf '%s' "$share_arg" | tr ',' ' '); do
+      [ "$k" = none ] && continue
+      is_item "$k" || die "unknown item '$k' (items: $(item_keys | tr '\n' ' '))"
+      chosen+="$k "
+    done
+  else
+    say ""
+    if [ "$group" = main ]; then say "${B}What should '$name' share with your main account (~/.claude)?${N}"
+    else say "${B}What should '$name' share with the other accounts in group '$group'?${N}"; fi
+    say "${D}Sign-in is always separate. Shared items are symlinks: a change in one account shows up in the others.${N}"
+    print_items_table
+    say ""
+    if [ "$yes" = 1 ] || ask_yn "Use the recommended choice?" y; then
+      chosen="$(recommended) "
+    else
+      while IFS='|' read -r k _ _ def desc; do
+        if ask_yn "  share ${B}$k${N}? ${D}($desc)${N}" "$def"; then chosen+="$k "; fi
+      done < <(items)
+    fi
+  fi
+  chosen="${chosen% }"
+
+  # 3. create
+  [ "$new_group" = 0 ] || create_group "$group" "$seed"
+  mkdir -p "$acct"; chmod 700 "$acct"
+  write_conf "$name" "$group" "$chosen"
+  if [ -n "$root" ]; then
+    for k in $chosen; do link_item "$acct" "$root" "$k" 0 || true; done
+    if [[ " $chosen " == *" mcp "* ]]; then
+      local src; src="$(mcp_source "$name")"
+      if [ -n "$src" ]; then merge_mcp "$src" "$acct/.claude.json"; fi
+    fi
+  fi
+  write_wrapper "$name"
+
+  say ""
+  say "${G}✓${N} Account '$name' is ready"
+  say "  Folder  : $acct"
+  say "  Command : claude-$name"
+  case "$group" in
+    main) say "  Group   : main (shares with ~/.claude)" ;;
+    none) say "  Group   : none (isolated)" ;;
+    *)    if [ "$new_group" = 1 ]; then extra=", new"; fi
+          if [ "$seed" = 1 ]; then extra="$extra, seeded from ~/.claude"; fi
+          say "  Group   : $group (${root/#$HOME/~}$extra)" ;;
+  esac
+  [ "$group" = none ] || say "  Shared  : ${chosen:-(nothing)}"
+  case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not on your PATH. Add to ~/.zshrc: export PATH=\"$BIN_DIR:\$PATH\"" ;; esac
+  say ""
+  say "Next: run ${B}claude-$name${N}, type ${B}/login${N} and sign in with that account (once)."
+}
+
+cmd_list() {
+  local n acct email printed=0
+  printf '%s%-12s %-18s %-12s %-32s %s%s\n' "$B" "ACCOUNT" "COMMAND" "GROUP" "SIGNED IN AS" "SHARED" "$N"
+  email="$(json_email "$MAIN_JSON")"
+  printf '%-12s %-18s %-12s %-32s %s\n' "(main)" "claude" "main" "${email:-not signed in}" "-"
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue; printed=1
+    acct="$(acct_dir "$n")"; email="$(json_email "$acct/.claude.json")"
+    printf '%-12s %-18s %-12s %-32s %s\n' "$n" "claude-$n" "$(group_of "$n")" "${email:-not signed in}" "$(shared_of "$n")"
+  done < <(accounts)
+  [ "$printed" = 1 ] || say "${D}(no extra accounts yet: ccaccounts add work)${N}"
+}
+
+cmd_share() { # NAME KEY...
+  [ $# -ge 2 ] || die "usage: ccaccounts share NAME ITEM..."
+  local name="$1" k cur root dst bak src; shift
+  is_account "$name" || die "no account called '$name'"
+  root="$(group_root "$(group_of "$name")")"
+  [ -n "$root" ] || die "'$name' is in group none (isolated); move it first: ccaccounts group $name GROUP"
+  cur="$(shared_of "$name")"
+  for k in "$@"; do
+    is_item "$k" || die "unknown item '$k' (items: $(item_keys | tr '\n' ' '))"
+    case "$(item_field "$k" 3)" in
+      file|dir)
+        dst="$(acct_dir "$name")/$(item_field "$k" 2)"
+        if [ -e "$dst" ] && [ ! -L "$dst" ] && ! { [ -d "$dst" ] && [ -z "$(ls -A "$dst")" ]; }; then
+          if [ ! -e "$root/$(item_field "$k" 2)" ]; then mv "$dst" "$root/$(item_field "$k" 2)"; say "  The group had no $k yet; it now uses this account's copy"
+          else bak="$dst.backup-$(date +%Y%m%d%H%M%S)"; mv "$dst" "$bak"; say "  Backed up the account's own $k: $bak"; fi
+        fi ;;
+      copy) src="$(mcp_source "$name")"; [ -z "$src" ] || merge_mcp "$src" "$(acct_dir "$name")/.claude.json" ;;
+    esac
+    link_item "$(acct_dir "$name")" "$root" "$k" 0 || true
+    [[ " $cur " == *" $k "* ]] || cur="$cur $k"
+    say "${G}✓${N} $k is now shared"
+  done
+  write_conf "$name" "$(group_of "$name")" "$(printf '%s' "$cur" | sed 's/^ *//')"
+}
+
+cmd_unshare() { # NAME KEY...
+  [ $# -ge 2 ] || die "usage: ccaccounts unshare NAME ITEM..."
+  local name="$1" k c cur new root; shift
+  is_account "$name" || die "no account called '$name'"
+  root="$(group_root "$(group_of "$name")")"
+  cur="$(shared_of "$name")"
+  for k in "$@"; do
+    is_item "$k" || die "unknown item '$k'"
+    [ -z "$root" ] || unlink_item "$(acct_dir "$name")" "$root" "$k"
+    new=""; for c in $cur; do [ "$c" = "$k" ] || new="$new $c"; done; cur="$new"
+    say "${G}✓${N} $k is now separate (the account keeps a copy of the current content)"
+  done
+  write_conf "$name" "$(group_of "$name")" "$(printf '%s' "$cur" | sed 's/^ *//')"
+}
+
+# Move an account to another group: stop sharing with the old one (keeping copies), then share with the new one.
+cmd_group() { # NAME GROUP [--seed|--no-seed]
+  local name="${1:-}" g="${2:-}" seed="" old oldroot root k keys acct dst bak e p ts
+  [ -n "$name" ] && [ -n "$g" ] || die "usage: ccaccounts group NAME GROUP|main|none [--seed|--no-seed]"
+  case "${3:-}" in --seed) seed=1 ;; --no-seed) seed=0 ;; "") ;; *) die "unknown option: $3" ;; esac
+  is_account "$name" || die "no account called '$name'"
+  check_group "$g"
+  old="$(group_of "$name")"; [ "$old" != "$g" ] || { say "'$name' is already in group $g"; return 0; }
+  acct="$(acct_dir "$name")"; oldroot="$(group_root "$old")"; root="$(group_root "$g")"
+  keys="$(shared_of "$name")"; ts="$(date +%Y%m%d%H%M%S)"
+  if [ -n "$oldroot" ]; then for k in $keys; do is_item "$k" && unlink_item "$acct" "$oldroot" "$k"; done; fi
+  if [ "$g" = none ]; then write_conf "$name" none ""; say "${G}✓${N} '$name' is now isolated (it keeps copies of what it shared)"; return 0; fi
+  if [ ! -d "$root" ]; then
+    if [ -z "$seed" ]; then if ask_yn "New group '$g': start it with a copy of your main setup?" y; then seed=1; else seed=0; fi; fi
+    create_group "$g" "$seed"
+  fi
+  [ -n "$keys" ] || keys="$(recommended)"
+  for k in $keys; do
+    is_item "$k" || continue
+    p="$(item_field "$k" 2)"; dst="$acct/$p"
+    case "$(item_field "$k" 3)" in
+      file|dir)
+        if [ -e "$dst" ] && [ ! -L "$dst" ] && ! { [ -d "$dst" ] && [ -z "$(ls -A "$dst")" ]; }; then
+          if [ ! -e "$root/$p" ]; then mv "$dst" "$root/$p"     # the group has none yet: adopt the account's copy
+          else bak="$dst.backup-$ts"; mv "$dst" "$bak"; fi
+        fi ;;
+      merge) # the account's own copies (left by leaving the old group) give way to the new group's entries
+        if [ -d "$dst" ] && [ -d "$root/$p" ]; then
+          for e in "$root/$p"/*; do
+            [ -e "$e" ] || continue
+            if [ -e "$dst/$(basename "$e")" ] && [ ! -L "$dst/$(basename "$e")" ]; then
+              mv "$dst/$(basename "$e")" "$dst/$(basename "$e").backup-$ts"
+            fi
+          done
+        fi ;;
+    esac
+    link_item "$acct" "$root" "$k" 0 || true
+  done
+  write_conf "$name" "$g" "$keys"
+  say "${G}✓${N} '$name' moved from group $old to $g (shared: $keys). Own copies the group already had were kept as *.backup-$ts."
+}
+
+cmd_relink() {
+  local name="${1:-}" quiet=0; [ "${2:-}" = --quiet ] && quiet=1
+  is_account "$name" || die "no account called '$name'"
+  relink "$name" "$quiet"
+}
+
+cmd_sync_mcp() { # NAME [--from main|ACCOUNT]
+  local name="${1:-}" src=""
+  is_account "$name" || die "usage: ccaccounts sync-mcp NAME [--from main|ACCOUNT]"
+  if [ "${2:-}" = --from ]; then
+    case "${3:-}" in
+      main) src="$MAIN_JSON" ;;
+      "") die "--from takes main or an account name" ;;
+      *) is_account "$3" || die "no account called '$3'"; src="$(acct_dir "$3")/.claude.json" ;;
+    esac
+  else
+    src="$(mcp_source "$name")"
+    [ -n "$src" ] || { say "No other account in group $(group_of "$name") has MCP servers; use --from main|ACCOUNT"; return 0; }
+  fi
+  merge_mcp "$src" "$(acct_dir "$name")/.claude.json"
+}
+
+line() { printf '  %s %s\n' "$1" "$2"; }
+
+cmd_doctor() {
+  local fix=0 problems=0 n acct k path kind dst src e email main_email v w g root own
+  local OK="${G}ok${N}     " NOTE="${Y}note${N}   " BAD="${R}PROBLEM${N}" FIXED="${G}fixed${N}  "
+  [ "${1:-}" = --fix ] && fix=1
+  say "${B}General${N}"
+  if command -v claude >/dev/null 2>&1; then
+    v="$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+    if [ -n "$v" ] && ! version_ge "$v" "$MIN_VERSION"; then line "$BAD" "Claude Code $v < $MIN_VERSION: sign-ins are not kept apart on macOS (claude update)"; problems=$((problems+1))
+    else line "$OK" "Claude Code ${v:-?} ($(command -v claude))"; fi
+  else line "$BAD" "'claude' is not on your PATH"; problems=$((problems+1)); fi
+  case ":$PATH:" in *":$BIN_DIR:"*) line "$OK" "$BIN_DIR is on your PATH" ;;
+    *) line "$BAD" "$BIN_DIR is not on your PATH, so claude-NAME commands are not found"; problems=$((problems+1)) ;; esac
+  [ -z "${CLAUDE_CONFIG_DIR:-}" ] || line "$NOTE" "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR is set in your shell"
+  command -v jq >/dev/null 2>&1 || line "$NOTE" "jq not found: MCP copying does not work"
+  main_email="$(json_email "$MAIN_JSON")"
+  line "$OK" "main account: claude -> $MAIN (${main_email:-not signed in})"
+  line "$OK" "ccaccounts $VERSION ($(install_kind) install: $SELF)"
+  if [ -L "$(skill_dst)" ] && [ ! -e "$(skill_dst)" ]; then
+    if [ "$fix" = 1 ]; then ln -sfn "$(skill_src)" "$(skill_dst)"; line "$FIXED" "skill link pointed nowhere; now $(skill_src)"
+    else line "$BAD" "skill link $(skill_dst) points nowhere (ccaccounts doctor --fix)"; problems=$((problems+1)); fi
+  elif [ -e "$(skill_dst)" ]; then line "$OK" "skill installed: $(skill_dst)"
+  elif ! plugin_installed; then line "$NOTE" "skill not installed, so Claude Code cannot manage accounts for you (ccaccounts install-skill)"; fi
+  if [ -e "$(skill_dst)" ] && plugin_installed; then
+    line "$NOTE" "the skill is installed twice (link and $PLUGIN_ID plugin); keep one: /plugin uninstall $PLUGIN_ID, or ccaccounts uninstall-skill"
+  fi
+
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    acct="$(acct_dir "$n")"; g="$(group_of "$n")"; root="$(group_root "$g")"
+    say ""; say "${B}$n${N}  ($acct, group $g)"
+    w="$(wrapper "$n")"
+    if is_our_wrapper "$w" && ! wrapper_current "$w"; then
+      if [ "$fix" = 1 ]; then write_wrapper "$n"; line "$FIXED" "command claude-$n updated to the current format"
+      else line "$NOTE" "command claude-$n is in an older format (doctor --fix updates it)"; fi
+    elif is_our_wrapper "$w"; then line "$OK" "command: claude-$n"
+    elif [ "$fix" = 1 ]; then write_wrapper "$n"; line "$FIXED" "command claude-$n written again"
+    else line "$BAD" "command claude-$n is missing (ccaccounts doctor --fix)"; problems=$((problems+1)); fi
+    email="$(json_email "$acct/.claude.json")"
+    if [ -n "$email" ]; then line "$OK" "signed in as $email"
+    else line "$NOTE" "not signed in yet: run claude-$n and type /login"; fi
+    if [ -n "$email" ] && [ "$email" = "$main_email" ]; then
+      line "$NOTE" "signed in with the same email as the main account; you may want to /login with another account"
+    fi
+    if [ -z "$root" ]; then line "$OK" "isolated (shares nothing)"; continue; fi
+    if [ ! -d "$root" ]; then line "$BAD" "group folder $root is missing"; problems=$((problems+1)); continue; fi
+    [ "$fix" = 0 ] || relink "$n" 1 || true
+    for k in $(shared_of "$n"); do
+      is_item "$k" || continue
+      path="$(item_field "$k" 2)"; kind="$(item_field "$k" 3)"; src="$root/$path"; dst="$acct/$path"
+      case "$kind" in
+        file|dir)
+          if points_to "$dst" "$src"; then line "$OK" "$k shared"
+          elif [ -e "$dst" ] && [ ! -L "$dst" ]; then
+            line "$BAD" "$k should be shared but $dst is a real file or folder (something may have written over the link)."
+            say  "           Keep it separate: ccaccounts unshare $n $k    or back it up and link: ccaccounts share $n $k"
+            problems=$((problems+1))
+          else line "$NOTE" "$k is not linked (doctor --fix links it)"; fi ;;
+        merge)
+          own=""
+          for e in "$dst"/*; do
+            [ -e "$e" ] || [ -L "$e" ] || continue
+            [ -L "$e" ] || [ "$(basename "$e")" = synced ] || own="$own $(basename "$e")"
+          done
+          line "$OK" "$k shared${own:+, only in this account:$own}" ;;
+        copy) line "$OK" "$k: copied once (refresh: ccaccounts sync-mcp $n)" ;;
+      esac
+    done
+  done < <(accounts)
+
+  for w in "$BIN_DIR"/claude-*; do   # commands whose account folder is gone
+    is_our_wrapper "$w" || continue
+    n="${w##*/claude-}"; is_account "$n" && continue
+    say ""; line "$NOTE" "$w is left over but its account folder is gone (delete: rm \"$w\")"
+  done
+
+  say ""
+  if [ "$problems" -gt 0 ]; then say "$problems problem(s) found."; return 1; fi
+  say "No problems found."
+}
+
+cmd_remove() {
+  local name="" del=0 acct reply
+  while [ $# -gt 0 ]; do
+    case "$1" in --delete-data) del=1 ;; -*) die "unknown option: $1" ;; *) name="$1" ;; esac; shift
+  done
+  is_account "$name" || die "usage: ccaccounts remove NAME [--delete-data]"
+  acct="$(acct_dir "$name")"
+  if is_our_wrapper "$(wrapper "$name")"; then rm -f "$(wrapper "$name")"; fi
+  say "${G}✓${N} removed the claude-$name command"
+  if [ "$del" = 0 ]; then
+    say "The account folder stays: $acct (sign-in, history). Bring the command back: ccaccounts doctor --fix"
+    return 0
+  fi
+  say "${Y}Sign out first${N} so the macOS Keychain entry is removed too:  claude-$name  ->  /logout"
+  reply="$(ask "Type the account name to delete its folder ($name):" "")"
+  [ "$reply" = "$name" ] || die "not deleted"
+  # Shared items are only links; rm -rf removes a link, never what it points to.
+  rm -rf "$acct"
+  say "${G}✓${N} deleted $acct (group folders and ~/.claude untouched)"
+}
+
+cmd_install_skill() {
+  local src dst; src="$(skill_src)"; dst="$(skill_dst)"
+  [ -f "$src/SKILL.md" ] || die "skill files not found at $src"
+  [ ! -e "$dst" ] || [ -L "$dst" ] || die "$dst exists and is not a link; not touching it"
+  mkdir -p "$(dirname "$dst")"; ln -sfn "$src" "$dst"
+  say "${G}✓${N} skill: $dst (ask Claude Code to manage your accounts)"
+  if plugin_installed; then warn "the $PLUGIN_ID plugin is installed too, so the skill is there twice; keep one (/plugin uninstall $PLUGIN_ID)"; fi
+}
+
+cmd_uninstall_skill() {
+  local dst; dst="$(skill_dst)"
+  if [ -L "$dst" ]; then rm -f "$dst"; say "${G}✓${N} removed the skill link $dst"; else say "No skill link at $dst"; fi
+}
+
+cmd_update() {
+  local dir
+  case "$(install_kind)" in
+    brew)
+      say "Installed with Homebrew: brew upgrade ccaccounts"
+      brew upgrade ccaccounts || true
+      exec "$(brew_opt)/bin/ccaccounts" post-update "$VERSION" ;;
+    git)
+      dir="$(dirname "$SELF")"
+      git -C "$dir" pull --ff-only --quiet || die "could not update $dir (local changes?); fix it there and run git pull"
+      exec "$SELF" post-update "$VERSION" ;;
+    *) die "ccaccounts was not installed from git or Homebrew; reinstall it from $REPO_URL" ;;
+  esac
+}
+
+# Runs from the new version after an update: refresh what older versions wrote.
+cmd_post_update() { # OLD-VERSION
+  local n
+  while IFS= read -r n; do [ -z "$n" ] || write_wrapper "$n"; done < <(accounts)
+  if [ -L "$(skill_dst)" ]; then ln -sfn "$(skill_src)" "$(skill_dst)"; fi
+  if [ "${1:-}" = "$VERSION" ]; then say "Already up to date (ccaccounts $VERSION)"
+  else say "${G}✓${N} Updated ccaccounts ${1:-?} -> $VERSION. Changes: $REPO_URL/blob/main/CHANGELOG.md"; fi
+  if plugin_installed; then say "Plugin users: /plugin marketplace update $MARKETPLACE_ID"; fi
+}
+
+cmd_uninstall() { # [--all]
+  local all=0 n
+  case "${1:-}" in --all) all=1 ;; "") ;; *) die "usage: ccaccounts uninstall [--all]" ;; esac
+  if [ "$all" = 1 ]; then
+    while IFS= read -r n; do
+      [ -n "$n" ] || continue
+      if is_our_wrapper "$(wrapper "$n")"; then rm -f "$(wrapper "$n")"; say "${G}✓${N} removed claude-$n"; fi
+    done < <(accounts)
+  fi
+  [ ! -L "$(skill_dst)" ] || { rm -f "$(skill_dst)"; say "${G}✓${N} removed the skill link $(skill_dst)"; }
+  case "$(install_kind)" in
+    git)
+      if [ -L "$BIN_DIR/ccaccounts" ]; then rm -f "$BIN_DIR/ccaccounts"; say "${G}✓${N} removed $BIN_DIR/ccaccounts"; fi
+      say "Delete the code too: rm -rf \"$(dirname "$SELF")\"" ;;
+    brew) say "Remove the command: brew uninstall ccaccounts" ;;
+  esac
+  if plugin_installed; then say "Remove the plugin: /plugin uninstall $PLUGIN_ID"; fi
+  if [ "$all" = 1 ]; then
+    say "Account folders (~/.claude-NAME, sign-ins and history) and group folders (${GROUPS_DIR/#$HOME/~}) were kept. ~/.claude was not touched."
+  elif [ -n "$(accounts)" ]; then
+    say "Your accounts keep working: claude-$(accounts | head -1) and the rest. Remove their commands too: ccaccounts uninstall --all"
+  fi
+}
+
+cmd_setup() {
+  preflight
+  local email name added=""
+  email="$(json_email "$MAIN_JSON")"
+  say ""
+  say "${B}ccaccounts setup${N}"
+  say "Your main account stays as it is: ${B}claude${N} -> ~/.claude ${D}(${email:-not signed in yet})${N}"
+  say "Each extra account gets its own command (e.g. ${B}claude-work${N}) and its own sign-in; they can run at the same time."
+  say "Accounts join a ${B}group${N}: 'main' shares with ~/.claude, a named group shares only within itself, 'none' is isolated."
+  while true; do
+    say ""
+    name="$(ask "Name of the account to add (e.g. work; leave empty to finish):" "")"
+    [ -n "$name" ] || break
+    name="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | tr ' _' '--')"
+    if is_account "$name"; then say "'$name' already exists."; continue; fi
+    ( cmd_add "$name" ) || continue
+    added="$added $name"
+  done
+  say ""
+  if [ -n "$added" ]; then
+    say "${B}Summary${N}"; cmd_list
+    say ""
+    say "For each new account, once: ${B}claude-NAME${N} -> ${B}/login${N}"
+  else
+    say "No accounts added. Add one later: ccaccounts add work"
+  fi
+}
+
+usage() {
+  cat <<EOF
+ccaccounts $VERSION: several Claude Code accounts at once, each with its own sign-in.
+
+Usage:
+  ccaccounts setup                       Interactive setup wizard
+  ccaccounts add NAME [--group G|main|none] [--share a,b,...|none] [--yes] [--seed|--no-seed]
+                                              Add an account -> command claude-NAME (~/.claude-NAME)
+  ccaccounts list                        Accounts, groups, sign-ins, shared items
+  ccaccounts groups                      Groups and their members
+  ccaccounts group NAME GROUP|main|none  Move an account to another group
+  ccaccounts share NAME ITEM...          Share an item with the account's group
+  ccaccounts unshare NAME ITEM...        Stop sharing (the account keeps a copy)
+  ccaccounts sync-mcp NAME [--from main|ACCOUNT]
+                                              Copy MCP servers again
+  ccaccounts doctor [--fix]              Check and repair
+  ccaccounts remove NAME [--delete-data] Remove the command (and optionally the account's data)
+  ccaccounts items                       What can be shared
+  ccaccounts update                      Update ccaccounts (git pull or brew upgrade)
+  ccaccounts install-skill | uninstall-skill
+                                         Add or remove the skill that lets Claude Code run these commands
+  ccaccounts uninstall [--all]           Remove ccaccounts (--all: also every claude-NAME command)
+  ccaccounts version
+
+Groups: 'main' shares with ~/.claude (the plain 'claude' command), a named group shares only
+among its members (~/.claude-shared/GROUP), 'none' is fully isolated.
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"; [ $# -gt 0 ] && shift
+  case "$cmd" in
+    setup) cmd_setup ;;
+    add) cmd_add "$@" ;;
+    list|ls) cmd_list ;;
+    groups) print_groups ;;
+    group|move) cmd_group "$@" ;;
+    share) cmd_share "$@" ;;
+    unshare) cmd_unshare "$@" ;;
+    relink) cmd_relink "$@" ;;
+    sync-mcp) cmd_sync_mcp "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    remove|rm) cmd_remove "$@" ;;
+    items) print_items_table ;;
+    update|upgrade) cmd_update ;;
+    post-update) cmd_post_update "$@" ;;
+    install-skill) cmd_install_skill ;;
+    uninstall-skill) cmd_uninstall_skill ;;
+    uninstall) cmd_uninstall "$@" ;;
+    version|--version|-v) say "ccaccounts $VERSION" ;;
+    help|--help|-h) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
