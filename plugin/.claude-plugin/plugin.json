@@ -1,6 +1,6 @@
 {
   "name": "multi-account",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Manage several Claude Code accounts (claude-NAME commands) and what they share, from inside Claude Code. Needs the ccaccounts CLI.",
   "author": {
     "name": "cafercangundogdu"
