@@ -12,7 +12,7 @@
 # Works with the macOS system bash (3.2). MIT License.
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 MAIN="${CCACCOUNTS_MAIN:-$HOME/.claude}"
 # Default ~/.claude keeps its state file beside the folder (~/.claude.json); a custom config folder keeps it inside.
 if [ "$MAIN" = "$HOME/.claude" ]; then MAIN_JSON="$HOME/.claude.json"; else MAIN_JSON="$MAIN/.claude.json"; fi
