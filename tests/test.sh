@@ -106,9 +106,35 @@ grep -q "Current week (all models): 7% used CFG=$HOME/.claude-work\$" "$T/out" &
 grep -q 'CFG=unset' "$T/out" && fail "usage NAME shows only that account" || ok
 if run usage nosuch; then fail "usage of an unknown account"; else ok; fi
 
+# --- default account: the claude function in the shell startup file
+export CCACCOUNTS_RC="$HOME/.zshrc"
+[ "$("$CA" default)" = main ] && ok || fail "default is main at first"
+run default work
+[ "$("$CA" default)" = work ] && ok || fail "default work is saved"
+run default work
+[ "$(grep -c '^# >>> ccaccounts default account >>>$' "$HOME/.zshrc")" = 1 ] && ok || fail "the claude function is added once"
+typed() { bash -c 'source "$HOME/.zshrc"; claude' 2>&1; }   # what typing claude in a new terminal runs
+[ "$(typed)" = "CFG=$HOME/.claude-work" ] && ok || fail "typing claude opens the default account"
+[ "$(CLAUDE_CONFIG_DIR=/x bash -c 'source "$HOME/.zshrc"; claude' 2>&1)" = "CFG=/x" ] && ok || fail "a set CLAUDE_CONFIG_DIR wins over the default"
+[ "$(bash -c 'source "$HOME/.zshrc"; command claude' 2>&1)" = "CFG=" ] && ok || fail "command claude still opens main"
+"$CA" list </dev/null > "$T/out" 2>&1; grep -q "Typing claude opens 'work'" "$T/out" && ok || fail "list names the default"
+"$CA" doctor </dev/null > "$T/out" 2>&1 || true; grep -q "typing claude opens 'work'" "$T/out" && ok || fail "doctor reports the default"
+if run default nosuch; then fail "default of an unknown account"; else ok; fi
+run default main
+[ "$(typed)" = "CFG=" ] && ok || fail "default main opens the main account again"
+grep -qF '# >>> ccaccounts default account >>>' "$HOME/.zshrc" && ok || fail "default main keeps the function"
+run add tmpacct --group none
+run default tmpacct
+run remove tmpacct
+[ "$("$CA" default)" = main ] && ok || fail "removing the default account resets it to main"
+run default work
+run default main --off
+! grep -qF 'ccaccounts default account' "$HOME/.zshrc" && ok || fail "--off removes the function"
+run default work
 run uninstall-skill
 [ ! -e "$HOME/.claude/skills/ccaccounts" ] && ok || fail "uninstall-skill removes the link"
 run uninstall --all
+! grep -qF 'ccaccounts default account' "$HOME/.zshrc" && [ ! -e "$HOME/.config/ccaccounts/default" ] && ok || fail "uninstall removes the claude function and the default"
 [ ! -e "$CCACCOUNTS_BIN/claude-work" ] && [ -d "$A" ] && [ -f "$HOME/.claude/settings.json" ] && ok || fail "uninstall --all removes commands, keeps data"
 
 if run add 'Bad Name' --yes; then fail "bad name accepted"; else ok; fi

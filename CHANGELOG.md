@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- `ccaccounts default [NAME|main] [--off]`: choose which account plain `claude` opens. A small `claude` shell function in `~/.zshrc` (or `~/.bashrc`) reads the choice each time, so switching works at once in every terminal. Scripts, IDEs and the Claude Desktop app keep using the main account; `command claude` always opens it.
+- `list` and `doctor` show the default; `doctor --fix` repairs a missing function or a default that points at a removed account; `remove` and `uninstall` clean up after it.
+
 ## 0.2.0
 
 - `ccaccounts usage [NAME...]`: plan usage of every account (what `/usage` shows), one live `claude -p /usage` per account, run side by side.

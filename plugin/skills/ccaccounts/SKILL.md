@@ -5,7 +5,7 @@ description: Manage several Claude Code accounts on this machine with the ccacco
 
 # ccaccounts
 
-`ccaccounts` gives each extra Claude Code account its own config folder (`~/.claude-NAME`) and command (`claude-NAME`), so several accounts stay signed in at once. The plain `claude` command is the main account (`~/.claude`) and is never changed.
+`ccaccounts` gives each extra Claude Code account its own config folder (`~/.claude-NAME`) and command (`claude-NAME`), so several accounts stay signed in at once. The plain `claude` command is the main account (`~/.claude`), unless the user picks another default with `ccaccounts default NAME`.
 
 **Groups** decide what an account shares:
 - `main`: shares with `~/.claude` (the main account).
@@ -31,6 +31,7 @@ You run without a terminal, so the interactive wizard cannot ask its questions. 
 | Move to another group | `ccaccounts group NAME GROUP --seed` (or `--no-seed`, or `none`) |
 | Share / stop sharing an item | `ccaccounts share NAME ITEM...` / `ccaccounts unshare NAME ITEM...` |
 | Copy MCP servers again | `ccaccounts sync-mcp NAME [--from main\|ACCOUNT]` |
+| Make plain `claude` open an account / show it / back to main | `ccaccounts default NAME` / `ccaccounts default` / `ccaccounts default main` |
 | Plan usage of every account (or of some) | `ccaccounts usage` / `ccaccounts usage NAME...` |
 | Check / repair | `ccaccounts doctor` / `ccaccounts doctor --fix` |
 | Remove the command, keep the data | `ccaccounts remove NAME` |
@@ -50,5 +51,6 @@ Names use lowercase letters, digits and `-`.
 - Sharing `memory` mixes project memory and transcripts across the group, so work data can reach a personal account. Mention this before you share it.
 - `doctor` reports a `PROBLEM` when a shared file was replaced by a real file. Offer the two fixes it prints: `unshare` keeps the account's version, and `share` backs up the account's version and relinks.
 - IDE extensions and the Claude Desktop Code tab ignore these commands and use the main account.
+- After the first `ccaccounts default NAME`, the user opens a new terminal once (the `claude` function goes into their shell startup file); later switches work at once. `command claude` opens the main account.
 
 After any change, run `ccaccounts list` and show the result.

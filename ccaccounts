@@ -22,6 +22,12 @@ CONF_NAME=".ccaccounts.conf"
 WRAPPER_MARK="# ccaccounts wrapper"
 MIN_VERSION="2.1.144"   # first release with per-config-directory macOS Keychain entries
 RESERVED_NAMES="accounts shared code"
+STATE_DIR="${CCACCOUNTS_STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/ccaccounts}"
+DEFAULT_FILE="$STATE_DIR/default"   # the account the plain `claude` command opens (absent = main)
+if [ -n "${CCACCOUNTS_RC:-}" ]; then RC_FILE="$CCACCOUNTS_RC"
+elif [ "${SHELL##*/}" = bash ]; then RC_FILE="$HOME/.bashrc"; else RC_FILE="$HOME/.zshrc"; fi
+HOOK_BEGIN="# >>> ccaccounts default account >>>"
+HOOK_END="# <<< ccaccounts default account <<<"
 # Where this script really lives: follow links (~/.local/bin/ccaccounts -> checkout, or
 # Homebrew's bin/ccaccounts -> Cellar/ccaccounts/VERSION/bin/ccaccounts).
 SELF="${BASH_SOURCE[0]}"
@@ -475,6 +481,8 @@ cmd_list() {
     printf '%-12s %-18s %-12s %-32s %s\n' "$n" "claude-$n" "$(group_of "$n")" "${email:-not signed in}" "$(shared_of "$n")"
   done < <(accounts)
   [ "$printed" = 1 ] || say "${D}(no extra accounts yet: ccaccounts add work)${N}"
+  local d; d="$(default_account)"
+  [ "$d" = main ] || say "${D}Typing claude opens '$d' (ccaccounts default); the main account: command claude${N}"
 }
 
 cmd_share() { # NAME KEY...
@@ -584,7 +592,7 @@ cmd_sync_mcp() { # NAME [--from main|ACCOUNT]
 line() { printf '  %s %s\n' "$1" "$2"; }
 
 cmd_doctor() {
-  local fix=0 problems=0 n acct k path kind dst src e email main_email v w g root own
+  local fix=0 problems=0 n acct k path kind dst src e email main_email v w g root own d
   local OK="${G}ok${N}     " NOTE="${Y}note${N}   " BAD="${R}PROBLEM${N}" FIXED="${G}fixed${N}  "
   [ "${1:-}" = --fix ] && fix=1
   say "${B}General${N}"
@@ -600,6 +608,16 @@ cmd_doctor() {
   main_email="$(json_email "$MAIN_JSON")"
   line "$OK" "main account: claude -> $MAIN (${main_email:-not signed in})"
   line "$OK" "ccaccounts $VERSION ($(install_kind) install: $SELF)"
+  d="$(default_account)"
+  if [ "$d" != main ]; then
+    if ! is_account "$d" || [ ! -x "$(wrapper "$d")" ]; then
+      if [ "$fix" = 1 ] && ! is_account "$d"; then rm -f "$DEFAULT_FILE"; line "$FIXED" "default account '$d' no longer exists; claude opens the main account"
+      else line "$BAD" "claude should open '$d', but claude-$d is missing (ccaccounts doctor --fix, or ccaccounts default main)"; problems=$((problems+1)); fi
+    elif ! hook_installed; then
+      if [ "$fix" = 1 ]; then install_hook || true; line "$FIXED" "added the claude function to $RC_FILE (open a new terminal)"
+      else line "$BAD" "default account is '$d', but $RC_FILE has no claude function (ccaccounts doctor --fix)"; problems=$((problems+1)); fi
+    else line "$OK" "typing claude opens '$d' (ccaccounts default); the main account: command claude"; fi
+  fi
   if [ -L "$(skill_dst)" ] && [ ! -e "$(skill_dst)" ]; then
     if [ "$fix" = 1 ]; then ln -sfn "$(skill_src)" "$(skill_dst)"; line "$FIXED" "skill link pointed nowhere; now $(skill_src)"
     else line "$BAD" "skill link $(skill_dst) points nowhere (ccaccounts doctor --fix)"; problems=$((problems+1)); fi
@@ -672,6 +690,7 @@ cmd_remove() {
   acct="$(acct_dir "$name")"
   if is_our_wrapper "$(wrapper "$name")"; then rm -f "$(wrapper "$name")"; fi
   say "${G}✓${N} removed the claude-$name command"
+  if [ "$(default_account)" = "$name" ]; then rm -f "$DEFAULT_FILE"; say "${G}✓${N} claude opens the main account again (it opened '$name')"; fi
   if [ "$del" = 0 ]; then
     say "The account folder stays: $acct (sign-in, history). Bring the command back: ccaccounts doctor --fix"
     return 0
@@ -733,6 +752,8 @@ cmd_uninstall() { # [--all]
     done < <(accounts)
   fi
   [ ! -L "$(skill_dst)" ] || { rm -f "$(skill_dst)"; say "${G}✓${N} removed the skill link $(skill_dst)"; }
+  rm -f "$DEFAULT_FILE"
+  if remove_hook; then say "${G}✓${N} removed the claude function from $RC_FILE; claude opens the main account (open a new terminal)"; fi
   case "$(install_kind)" in
     git)
       if [ -L "$BIN_DIR/ccaccounts" ]; then rm -f "$BIN_DIR/ccaccounts"; say "${G}✓${N} removed $BIN_DIR/ccaccounts"; fi
@@ -805,6 +826,69 @@ cmd_usage() { # [NAME...]
   rm -rf "$tmp"
 }
 
+# ---------------------------------------------------------------------------------------------
+# Default account: a small `claude` shell function in your shell startup file. Each time you type
+# `claude` it reads $DEFAULT_FILE and runs claude-NAME instead; with no default it runs the real
+# claude. Only what you type in a terminal changes: scripts, IDEs and the Claude Desktop app keep
+# using the real claude binary, and a set CLAUDE_CONFIG_DIR always wins.
+# ---------------------------------------------------------------------------------------------
+default_account() {
+  local d=""
+  if [ -r "$DEFAULT_FILE" ]; then IFS= read -r d < "$DEFAULT_FILE" || true; fi
+  printf '%s' "${d:-main}"
+}
+hook_installed() { grep -qxF "$HOOK_BEGIN" "$RC_FILE" 2>/dev/null; }
+install_hook() {
+  if hook_installed; then return 1; fi
+  local f="$DEFAULT_FILE"; case "$f" in "$HOME"/*) f="\$HOME/${f#"$HOME"/}" ;; esac
+  cat >> "$RC_FILE" <<EOF
+
+$HOOK_BEGIN
+# Lets 'ccaccounts default NAME' choose which account plain \`claude\` opens. Remove: ccaccounts default main --off
+claude() {
+  local _ccd=""
+  if [ -z "\${CLAUDE_CONFIG_DIR:-}" ] && [ -r "$f" ]; then IFS= read -r _ccd < "$f" || true; fi
+  if [ -n "\$_ccd" ] && command -v "claude-\$_ccd" >/dev/null 2>&1; then command "claude-\$_ccd" "\$@"; else command claude "\$@"; fi
+}
+$HOOK_END
+EOF
+}
+remove_hook() {
+  if ! hook_installed; then return 1; fi
+  local tmp; tmp="$(mktemp)"
+  awk -v b="$HOOK_BEGIN" -v e="$HOOK_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$RC_FILE" > "$tmp"
+  cat "$tmp" > "$RC_FILE"; rm -f "$tmp"
+}
+
+cmd_default() { # [NAME|main] [--off]
+  local name="" off=0 email
+  while [ $# -gt 0 ]; do
+    case "$1" in --off) off=1 ;; -*) die "unknown option: $1" ;; *) name="$1" ;; esac; shift
+  done
+  if [ -z "$name" ] && [ "$off" = 0 ]; then
+    say "$(default_account)"; return 0
+  fi
+  if [ "$off" = 1 ] || [ "$name" = main ]; then
+    [ -z "$name" ] || [ "$name" = main ] || die "--off goes with main: ccaccounts default main --off"
+    rm -f "$DEFAULT_FILE"
+    email="$(json_email "$MAIN_JSON")"
+    say "${G}✓${N} claude opens the main account (${email:-not signed in})"
+    if [ "$off" = 1 ] && remove_hook; then say "${G}✓${N} removed the claude function from $RC_FILE (open a new terminal)"; fi
+    return 0
+  fi
+  is_account "$name" || die "no account called '$name' (ccaccounts list)"
+  [ -x "$(wrapper "$name")" ] || die "the claude-$name command is missing; bring it back with: ccaccounts doctor --fix"
+  mkdir -p "$STATE_DIR"; printf '%s\n' "$name" > "$DEFAULT_FILE"
+  email="$(json_email "$(acct_dir "$name")/.claude.json")"
+  say "${G}✓${N} claude now opens '$name' (${email:-not signed in yet})"
+  if install_hook; then
+    say "  Added a small claude function to $RC_FILE. Open a new terminal (or: source $RC_FILE) once;"
+    say "  after that, switching with ccaccounts default works at once in every terminal."
+  fi
+  say "  The main account: ${B}command claude${N}  |  back to main: ${B}ccaccounts default main${N}"
+  say "  ${D}Scripts, IDE extensions and the Claude Desktop app still use the main account.${N}"
+}
+
 usage() {
   cat <<EOF
 ccaccounts $VERSION: several Claude Code accounts at once, each with its own sign-in.
@@ -822,6 +906,7 @@ Usage:
                                               Copy MCP servers again
   ccaccounts doctor [--fix]              Check and repair
   ccaccounts remove NAME [--delete-data] Remove the command (and optionally the account's data)
+  ccaccounts default [NAME|main] [--off] Which account plain `claude` opens (no NAME: show it)
   ccaccounts usage [NAME...]             Plan usage (session / weekly limits) of every account
   ccaccounts items                       What can be shared
   ccaccounts update                      Update ccaccounts (git pull or brew upgrade)
@@ -850,6 +935,7 @@ main() {
     doctor) cmd_doctor "$@" ;;
     remove|rm) cmd_remove "$@" ;;
     usage) cmd_usage "$@" ;;
+    default) cmd_default "$@" ;;
     items) print_items_table ;;
     update|upgrade) cmd_update ;;
     post-update) cmd_post_update "$@" ;;

@@ -3,7 +3,7 @@
 Run several Claude Code accounts **at the same time**, each signed in on its own, and choose what they share: one setup for your personal accounts, another for client work, and isolated accounts that share nothing.
 
 ```
-claude           → your main account (~/.claude), never changed
+claude           → your main account (~/.claude), or the default you pick
 claude-work      → another account (~/.claude-work), its own sign-in
 claude-client-a  → ...
 ```
@@ -21,6 +21,16 @@ On top of that, `ccaccounts`:
 - **never shares account-bound content** (`skills/synced`, `plugins/synced`, synced from your claude.ai account),
 - links new skills and plugins of the group each time an account starts,
 - ships a **skill**, so you can ask Claude Code to manage accounts for you.
+
+## Default account
+
+`ccaccounts default work` makes plain `claude` open the `work` account; `ccaccounts default main` brings back your main account. With many accounts this saves typing the long names for the one you use most.
+
+The first time, a small `claude` shell function goes into `~/.zshrc` (`~/.bashrc` for bash). It reads the chosen account from `~/.config/ccaccounts/default` each time you type `claude`, so after one new terminal, switching works at once everywhere.
+
+- Only what you type in a terminal changes. Scripts, IDE extensions and the Claude Desktop app keep using the real `claude` binary, so they stay on the main account.
+- `command claude` always opens the main account. A set `CLAUDE_CONFIG_DIR` always wins.
+- `ccaccounts default` shows the current default; `ccaccounts default main --off` also removes the function.
 
 ## Groups
 
@@ -131,6 +141,7 @@ ccaccounts unshare work settings    # stop sharing (the account keeps a copy)
 | `add NAME [--group G\|main\|none] [--share a,b,…\|none] [--seed\|--no-seed] [--yes]` | Add an account (`--yes`: group main, recommended items) |
 | `list` | Accounts, groups, who each is signed in as, shared items |
 | `groups` | Groups and their members |
+| `default [NAME\|main] [--off]` | Which account plain `claude` opens; no NAME shows it |
 | `usage [NAME…]` | Plan usage of each account (the limits `/usage` shows), read live from Claude Code |
 | `group NAME GROUP\|main\|none` | Move an account to another group |
 | `share / unshare NAME ITEM…` | Change what an account shares |
