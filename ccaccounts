@@ -775,6 +775,36 @@ cmd_setup() {
   fi
 }
 
+cmd_usage() { # [NAME...]
+  # Live plan usage per account, from Claude Code's own /usage command (run once per account).
+  local names=() n dir tmp i=0 out
+  if [ $# -gt 0 ]; then
+    for n in "$@"; do [ "$n" = main ] || is_account "$n" || die "no account called '$n'"; names+=("$n"); done
+  else
+    names=(main); while IFS= read -r n; do [ -n "$n" ] && names+=("$n"); done < <(accounts)
+  fi
+  tmp="$(mktemp -d)"
+  for n in "${names[@]}"; do
+    # main runs without CLAUDE_CONFIG_DIR, as the plain claude command does (same Keychain entry).
+    if [ "$n" = main ]; then dir="${CCACCOUNTS_MAIN:-}"; else dir="$(acct_dir "$n")"; fi
+    ( cd "$tmp" || exit 1
+      if [ -n "$dir" ]; then export CLAUDE_CONFIG_DIR="$dir"; else unset CLAUDE_CONFIG_DIR; fi
+      perl -e 'alarm 90; exec @ARGV' claude -p "/usage" > "$tmp/$i.out" 2>&1 ) &
+    i=$((i+1))
+  done
+  wait
+  i=0
+  for n in "${names[@]}"; do
+    if [ "$n" = main ]; then say "${B}(main)${N} claude  $(json_email "$MAIN_JSON")"
+    else say "${B}$n${N} claude-$n  $(json_email "$(acct_dir "$n")/.claude.json")"; fi
+    out="$(grep -E '^Current ' "$tmp/$i.out" || true)"
+    if [ -n "$out" ]; then printf '%s\n' "$out" | sed 's/^/  /'
+    else say "  ${D}$(grep -m 1 . "$tmp/$i.out" || echo 'no usage data')${N}"; fi
+    i=$((i+1))
+  done
+  rm -rf "$tmp"
+}
+
 usage() {
   cat <<EOF
 ccaccounts $VERSION: several Claude Code accounts at once, each with its own sign-in.
@@ -792,6 +822,7 @@ Usage:
                                               Copy MCP servers again
   ccaccounts doctor [--fix]              Check and repair
   ccaccounts remove NAME [--delete-data] Remove the command (and optionally the account's data)
+  ccaccounts usage [NAME...]             Plan usage (session / weekly limits) of every account
   ccaccounts items                       What can be shared
   ccaccounts update                      Update ccaccounts (git pull or brew upgrade)
   ccaccounts install-skill | uninstall-skill
@@ -818,6 +849,7 @@ main() {
     sync-mcp) cmd_sync_mcp "$@" ;;
     doctor) cmd_doctor "$@" ;;
     remove|rm) cmd_remove "$@" ;;
+    usage) cmd_usage "$@" ;;
     items) print_items_table ;;
     update|upgrade) cmd_update ;;
     post-update) cmd_post_update "$@" ;;

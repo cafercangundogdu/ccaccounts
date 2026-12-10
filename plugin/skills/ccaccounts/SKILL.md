@@ -31,6 +31,7 @@ You run without a terminal, so the interactive wizard cannot ask its questions. 
 | Move to another group | `ccaccounts group NAME GROUP --seed` (or `--no-seed`, or `none`) |
 | Share / stop sharing an item | `ccaccounts share NAME ITEM...` / `ccaccounts unshare NAME ITEM...` |
 | Copy MCP servers again | `ccaccounts sync-mcp NAME [--from main\|ACCOUNT]` |
+| Plan usage of every account (or of some) | `ccaccounts usage` / `ccaccounts usage NAME...` |
 | Check / repair | `ccaccounts doctor` / `ccaccounts doctor --fix` |
 | Remove the command, keep the data | `ccaccounts remove NAME` |
 | Update ccaccounts | `ccaccounts update` (then show what changed: the CHANGELOG link it prints) |

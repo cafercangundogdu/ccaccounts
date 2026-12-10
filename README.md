@@ -131,6 +131,7 @@ ccaccounts unshare work settings    # stop sharing (the account keeps a copy)
 | `add NAME [--group G\|main\|none] [--share a,b,…\|none] [--seed\|--no-seed] [--yes]` | Add an account (`--yes`: group main, recommended items) |
 | `list` | Accounts, groups, who each is signed in as, shared items |
 | `groups` | Groups and their members |
+| `usage [NAME…]` | Plan usage of each account (the limits `/usage` shows), read live from Claude Code |
 | `group NAME GROUP\|main\|none` | Move an account to another group |
 | `share / unshare NAME ITEM…` | Change what an account shares |
 | `sync-mcp NAME [--from main\|ACCOUNT]` | Copy MCP servers again |

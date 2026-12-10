@@ -7,7 +7,7 @@ export HOME="$T/home" CCACCOUNTS_BIN="$T/home/.local/bin"; unset CLAUDE_CONFIG_D
 mkdir -p "$HOME/.claude/skills/synced/acct-uuid/docx" "$HOME/.claude/skills/my-skill" "$HOME/.claude/plugins/synced" "$T/fakebin"
 printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > "$HOME/.claude/settings.json"
 printf '{"oauthAccount":{"emailAddress":"me@personal.test"},"mcpServers":{"fs":{"command":"x"}}}\n' > "$HOME/.claude.json"
-printf '#!/bin/sh\n[ "$1" = --version ] && { echo "2.1.337 (Claude Code)"; exit 0; }\necho "CFG=$CLAUDE_CONFIG_DIR"\n' > "$T/fakebin/claude"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo "2.1.337 (Claude Code)"; exit 0; }\n[ "$1 $2" = "-p /usage" ] && { echo intro; echo "Current week (all models): 7%% used CFG=${CLAUDE_CONFIG_DIR:-unset}"; exit 0; }\necho "CFG=$CLAUDE_CONFIG_DIR"\n' > "$T/fakebin/claude"
 chmod +x "$T/fakebin/claude"
 ln -s "$ROOT/ccaccounts" "$T/fakebin/ccaccounts"     # the claude-NAME commands find ccaccounts on PATH
 export PATH="$T/fakebin:$CCACCOUNTS_BIN:$PATH"
@@ -97,6 +97,14 @@ git clone -q "$T/origin" "$T/checkout"
 sed -i.bak 's/^VERSION=".*"/VERSION="9.9.9"/' "$T/origin/ccaccounts"; "${GITC[@]}" commit -qam v2
 "$T/checkout/ccaccounts" update </dev/null > "$T/out" 2>&1; grep -q -- '-> 9.9.9' "$T/out" && ok || fail "update pulls the new version"
 [ "$("$T/checkout/ccaccounts" version)" = "ccaccounts 9.9.9" ] && ok || fail "checkout is on the new version"
+
+# --- usage: one /usage run per account, main without CLAUDE_CONFIG_DIR
+"$CA" usage </dev/null > "$T/out" 2>&1
+grep -q '^  Current week (all models): 7% used CFG=unset$' "$T/out" && ok || fail "usage runs main without a config dir"
+grep -q "Current week (all models): 7% used CFG=$HOME/.claude-work\$" "$T/out" && ok || fail "usage runs each account with its folder"
+"$CA" usage work </dev/null > "$T/out" 2>&1
+grep -q 'CFG=unset' "$T/out" && fail "usage NAME shows only that account" || ok
+if run usage nosuch; then fail "usage of an unknown account"; else ok; fi
 
 run uninstall-skill
 [ ! -e "$HOME/.claude/skills/ccaccounts" ] && ok || fail "uninstall-skill removes the link"

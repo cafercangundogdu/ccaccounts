@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+
+- `ccaccounts usage [NAME...]`: plan usage of every account (what `/usage` shows), one live `claude -p /usage` per account, run side by side.
+
 ## 0.1.0
 
 First public release.
