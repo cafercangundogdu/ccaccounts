@@ -2,7 +2,7 @@
 # Publish a new version:  scripts/release.sh 0.4.0
 #
 # Before running: add a "## 0.4.0" section to CHANGELOG.md and commit it.
-# The script then sets the version in ccaccounts and plugin.json, runs the tests, commits, tags
+# The script then sets the version in ccaccounts and both plugin.json files, runs the tests, commits, tags
 # v0.4.0, pushes, creates the GitHub release (notes from CHANGELOG.md) and points the Homebrew
 # formula in the tap repository at the new tag.
 set -euo pipefail
@@ -25,11 +25,13 @@ grep -q "^## $V\$" CHANGELOG.md || die "add a '## $V' section to CHANGELOG.md an
 
 # 1. version everywhere
 sed -i.bak -E "s/^VERSION=\"[^\"]*\"/VERSION=\"$V\"/" ccaccounts && rm -f ccaccounts.bak
-jq --arg v "$V" '.version = $v' plugin/.claude-plugin/plugin.json > plugin.json.tmp && mv plugin.json.tmp plugin/.claude-plugin/plugin.json
+for p in plugin nodes; do
+  jq --arg v "$V" '.version = $v' "$p/.claude-plugin/plugin.json" > plugin.json.tmp && mv plugin.json.tmp "$p/.claude-plugin/plugin.json"
+done
 bash tests/test.sh
 
 # 2. commit, tag, push, GitHub release
-git add ccaccounts plugin/.claude-plugin/plugin.json
+git add ccaccounts plugin/.claude-plugin/plugin.json nodes/.claude-plugin/plugin.json
 git diff --cached --quiet || git commit -qm "Release v$V"
 git tag -a "v$V" -m "v$V"
 git push -q origin main "v$V"

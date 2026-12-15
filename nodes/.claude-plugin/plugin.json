@@ -1,0 +1,17 @@
+{
+  "name": "nodes",
+  "version": "0.3.0",
+  "description": "See and run Claude Code agents on your other computers (ccaccounts nodes) beside the chat. Needs the ccaccounts CLI.",
+  "author": {
+    "name": "cafercangundogdu"
+  },
+  "homepage": "https://github.com/cafercangundogdu/ccaccounts",
+  "license": "MIT",
+  "keywords": [
+    "ssh",
+    "agents",
+    "nodes",
+    "remote"
+  ],
+  "types": "./types/index.d.ts"
+}

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `ccaccounts node`: use other computers over SSH as nodes that run Claude Code agents. `node add`, `list`, `remove`; `node agents` shows the agents on this computer and on every node in one table; `node run` starts a background agent that survives a lost connection, `node ask` waits for the answer; `node logs`, `wait`, `attach`, `stop` and `open` work with them.
+- New `nodes` plugin: a live `/nodes` pane in Claude Code, a status line count, every node as a subagent type (`nodes:NAME`), and the nodes' agents when Claude lists agents.
+- Fix: `ccaccounts help` ran `claude` by accident and dropped the word from the help text.
+
 ## 0.3.0
 
 - `ccaccounts default [NAME|main] [--off]`: choose which account plain `claude` opens. A small `claude` shell function in `~/.zshrc` (or `~/.bashrc`) reads the choice each time, so switching works at once in every terminal. Scripts, IDEs and the Claude Desktop app keep using the main account; `command claude` always opens it.

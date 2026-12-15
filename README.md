@@ -142,6 +142,7 @@ ccaccounts unshare work settings    # stop sharing (the account keeps a copy)
 | `list` | Accounts, groups, who each is signed in as, shared items |
 | `groups` | Groups and their members |
 | `default [NAME\|main] [--off]` | Which account plain `claude` opens; no NAME shows it |
+| `node …` | Agents on your other computers: see [Nodes](#nodes-agents-on-your-other-computers) |
 | `usage [NAME…]` | Plan usage of each account (the limits `/usage` shows), read live from Claude Code |
 | `group NAME GROUP\|main\|none` | Move an account to another group |
 | `share / unshare NAME ITEM…` | Change what an account shares |
@@ -151,6 +152,31 @@ ccaccounts unshare work settings    # stop sharing (the account keeps a copy)
 | `update` | Update ccaccounts (`git pull` or `brew upgrade`) |
 | `install-skill` / `uninstall-skill` | Add or remove the skill link in `~/.claude/skills` |
 | `uninstall [--all]` | Remove ccaccounts; `--all` also removes every `claude-NAME` command |
+
+## Nodes: agents on your other computers
+
+A node is another computer, reached over your own SSH, that runs Claude Code agents for you:
+
+```sh
+ccaccounts node add office me@192.168.1.20 --account work --dir '~/projects'
+ccaccounts node agents                     # this computer and every node, in one table
+ccaccounts node run office --name tests "Run the test suite and fix what fails"
+ccaccounts node ask office "Which branch is checked out?"   # waits, prints the answer
+ccaccounts node logs office 1a2b3c4d       # also: wait, attach, stop
+ccaccounts node open office                # interactive Claude Code there
+```
+
+To see all of this inside Claude Code (a live `/nodes` pane, a status line count, and every node as a subagent type), add the plugin:
+
+```text
+/plugin install nodes --marketplace cafercangundogdu/ccaccounts
+```
+
+- The node needs: SSH with a key (no password prompt), Claude Code, and the account signed in. ccaccounts itself is only needed there for accounts other than `main`. `node agents` and `node logs` need `jq` on this computer.
+- `node run` starts a Claude Code background session on the node, so it goes on when SSH disconnects. On Linux, run `loginctl enable-linger` there once so logging out never ends it. A reboot does end it.
+- Agents work on the node's files, with the node's settings and permission mode, and use the plan of the account they run as.
+- Claude Code asks once whether you trust a folder: `ccaccounts node open NAME --dir FOLDER`, accept, then `node run` works there. `node ask` (`claude -p`) does not ask, so use it only in folders you trust.
+- Nodes are kept in `~/.config/ccaccounts/nodes`.
 
 ## Good to know
 
