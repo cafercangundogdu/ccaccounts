@@ -52,6 +52,7 @@ A node is another computer, reached over SSH, that runs Claude Code agents. Run 
 | Wait for an agent, then read it | `ccaccounts node wait NODE ID` (run it in the background when it may take minutes) |
 | Read what an agent did | `ccaccounts node logs NODE ID` |
 | Stop an agent | `ccaccounts node stop NODE ID` |
+| Copy a conversation of this computer to a node | `ccaccounts node send NODE SESSION-ID --dir FOLDER` (the conversation only, not the files; then the user runs the command it prints) |
 | Add / remove a node | `ccaccounts node add NAME USER@HOST --account ACCOUNT --dir FOLDER` / `ccaccounts node remove NAME` |
 
 - The agent there sees only its prompt and the node's own files, not this conversation or this computer's files. Write a complete prompt, and say which folder and branch.

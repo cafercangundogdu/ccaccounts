@@ -37,6 +37,19 @@ run unshare work settings
 run share work settings
 [ -L "$A/settings.json" ] && ls "$A"/settings.json.backup-* >/dev/null && ok || fail "share backs up own copy"
 
+# --- Claude Code replaces linked plugin registries with files of its own: changes go back to the group
+K=plugins/known_marketplaces.json; M="$HOME/.claude"
+echo '{"a":{"p":"1"},"b":{"p":"1"}}' > "$M/$K"; run relink work --quiet
+[ -L "$A/$K" ] && ok || fail "marketplace list linked"
+rm "$A/$K"; printf '{"b":{"p":"2"},"c":{"p":"%s"}}' "$A/plugins/marketplaces/c" > "$A/$K"      # removed a, changed b, added c
+echo '{"a":{"p":"1"},"b":{"p":"1"},"d":{"p":"1"}}' > "$M/$K"                                    # main added d meanwhile
+run relink work --quiet
+[ -L "$A/$K" ] && ok || fail "marketplace list linked again"
+[ "$(jq -cS . "$M/$K")" = "{\"b\":{\"p\":\"2\"},\"c\":{\"p\":\"$M/plugins/marketplaces/c\"},\"d\":{\"p\":\"1\"}}" ] && ok || fail "marketplace changes merged: $(cat "$M/$K")"
+rm "$A/$K"; echo 'not json' > "$A/$K"; run relink work --quiet || true
+[ ! -L "$A/$K" ] && [ "$(jq 'length' "$M/$K")" = 3 ] && ok || fail "a broken list is left alone"
+rm "$A/$K" "$M/$K"; run relink work --quiet
+
 # --- named groups
 run add p1 --group personal --seed --share settings,skills,claudemd
 run add p2 --group personal --share settings,skills
@@ -167,6 +180,11 @@ sed 's/"working"/"done"/' "$NH/.local/bin/claude" > "$T/c" && cat "$T/c" > "$NH/
 [ "$("$CA" node wait office abc12345)" = "state: done"$'\n'"> hello"$'\n'"all done" ] && ok || fail "node wait"
 [ "$("$CA" node stop office abc12345)" = "stopped abc12345" ] && ok || fail "node stop"
 if run node stop office 'x;id'; then fail "bad agent id accepted"; else ok; fi
+mkdir -p "$HOME/.claude/projects/q"; echo '{"type":"user","message":{"content":"from here"}}' > "$HOME/.claude/projects/q/feed-1.jsonl"
+run node send office feed-1 --dir "$HOME/work dir"
+S2="$(find "$NH/.claude/projects" -name feed-1.jsonl)"; [ -n "$S2" ] && cmp -s "$S2" "$HOME/.claude/projects/q/feed-1.jsonl" && ok || fail "node send copies the session"
+if run node send office feed-1 --dir "$HOME/work dir"; then fail "node send overwrote a session"; else ok; fi
+[ "$("$CA" node logs local feed-1)" = "> from here" ] && ok || fail "node commands work on this computer as local"
 run node remove office
 [ ! -e "$HOME/.config/ccaccounts/nodes" ] && ok || fail "node remove"
 

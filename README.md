@@ -164,6 +164,7 @@ ccaccounts node run office --name tests "Run the test suite and fix what fails"
 ccaccounts node ask office "Which branch is checked out?"   # waits, prints the answer
 ccaccounts node logs office 1a2b3c4d       # also: wait, attach, stop
 ccaccounts node open office                # interactive Claude Code there
+ccaccounts node send office SESSION-ID     # copy a conversation there, to go on with it
 ```
 
 To see all of this inside Claude Code (a live `/nodes` pane, a status line count, and every node as a subagent type), add the plugin:
@@ -176,6 +177,7 @@ To see all of this inside Claude Code (a live `/nodes` pane, a status line count
 - `node run` starts a Claude Code background session on the node, so it goes on when SSH disconnects. On Linux, run `loginctl enable-linger` there once so logging out never ends it. A reboot does end it.
 - Agents work on the node's files, with the node's settings and permission mode, and use the plan of the account they run as.
 - Claude Code asks once whether you trust a folder: `ccaccounts node open NAME --dir FOLDER`, accept, then `node run` works there. `node ask` (`claude -p`) does not ask, so use it only in folders you trust.
+- `node send` copies the conversation, not the files it worked on: have the same project on the node, and name its folder with `--dir`.
 - Nodes are kept in `~/.config/ccaccounts/nodes`.
 
 ## Good to know

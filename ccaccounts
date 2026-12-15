@@ -209,6 +209,27 @@ points_to() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; }
 
 # Link one shared item into an account. Never deletes data: a real file or folder in the way is
 # left alone and reported (conflict), except an empty folder, which is replaced by the link.
+# Claude Code replaces these files when it writes them, which turns the account's link into a file of its own.
+# Bring what the account added, changed or removed since it was linked into the group's file; then link it again.
+rejoin_registry() { # GROUP_FILE ACCOUNT_FILE GROUP_ROOT ACCOUNT_DIR
+  local grp="$1" own="$2" base t; base="$(dirname "$own")/.ccaccounts-base.$(basename "$own")"
+  command -v jq >/dev/null 2>&1 && [ -f "$grp" ] || return 0
+  if [ -f "$own" ] && [ ! -L "$own" ]; then
+    [ -f "$base" ] || printf '{}' > "$base"
+    t="$(mktemp "$grp.XXXXXX")" || return 0
+    if jq -n --slurpfile g "$grp" --slurpfile o "$own" --slurpfile b "$base" --arg root "$3/" --arg acct "$4/" '
+        def entries: if (.plugins | type) == "object" then .plugins else . end;
+        def local: walk(if type == "string" and startswith($acct) then $root + .[($acct | length):] else . end);
+        ($g[0] | entries) as $grp | ($o[0] | local | entries) as $own | ($b[0] | entries) as $was
+        | ($grp | with_entries(select(.key as $k | ($own | has($k)) or ($was | has($k) | not))))
+          + ($own | with_entries(select(.key as $k | .value != $was[$k] and (($was | has($k)) or ($grp | has($k) | not)))))
+        | . as $all | if ($g[0].plugins | type) == "object" then $g[0] + {plugins: $all} else $all end' > "$t" 2>/dev/null && [ -s "$t" ]
+    then cat "$t" > "$grp" && rm -f "$own"; fi
+    rm -f "$t"
+  fi
+  if [ ! -e "$own" ] || [ -L "$own" ]; then cp "$grp" "$base"; fi
+}
+
 link_item() { # ACCOUNT_DIR GROUP_ROOT KEY QUIET(0/1) -> returns 1 on conflict
   local acct="$1" root="$2" key="$3" quiet="${4:-0}" path kind src dst e base rc=0
   path="$(item_field "$key" 2)"; kind="$(item_field "$key" 3)"
@@ -228,6 +249,8 @@ link_item() { # ACCOUNT_DIR GROUP_ROOT KEY QUIET(0/1) -> returns 1 on conflict
       mkdir -p "$src"
       if [ -L "$dst" ]; then rm -f "$dst"; fi
       mkdir -p "$dst"
+      if [ "$key" = plugins ]; then for base in known_marketplaces.json installed_plugins.json; do
+        rejoin_registry "$src/$base" "$dst/$base" "$root" "$acct"; done; fi
       for e in "$src"/* ; do
         [ -e "$e" ] || [ -L "$e" ] || continue
         base="$(basename "$e")"
@@ -911,7 +934,8 @@ cfg() { if [ "$1" = main ]; then echo "$HOME/.claude"; else echo "$HOME/.claude-
 need() { has "$1" || fail "no account \"$1\" on this computer (accounts: $(accts | tr "\n" " "))"; }
 go() { case "$1" in "~") d="$HOME" ;; "~/"*) d="$HOME/${1#??}" ;; *) d="$1" ;; esac; cd "$d" 2>/dev/null || fail "no folder $1 on this computer"; }
 owner() { for a in $(accts); do has "$a" || continue; cl "$a" agents --json --all 2>/dev/null </dev/null | tr -d " " | grep -q "\"id\":\"$1\"" && { echo "$a"; return; }; done; fail "no background agent $1 on this computer"; }
-do="$1"; shift
+transcript() { for a in $(accts); do for f in "$(cfg "$a")"/projects/*/"$1"*.jsonl; do [ -f "$f" ] && { echo "$f"; return; }; done; done; return 1; }
+do="$1"; shift; ids=""
 case "$do" in
   check)
     need "$1"; go "$2"; v="$(cl "$1" --version 2>/dev/null </dev/null)"; echo "$(uname -sm), Claude Code ${v%% *}"
@@ -920,31 +944,52 @@ case "$do" in
     command -v claude >/dev/null 2>&1 || fail "claude not found"
     for a in $(accts); do has "$a" || continue
       out="$(cl "$a" agents --json $1 2>/dev/null </dev/null)"; case "$out" in "["*) ;; *) out=null ;; esac
-      printf "{\"account\":\"%s\",\"sessions\":%s}\n" "$a" "$out"; done ;;
+      printf "{\"account\":\"%s\",\"sessions\":%s}\n" "$a" "$out"; ids="$ids $(printf "%s" "$out" | grep -o "\"sessionId\": *\"[^\"]*\"" | cut -d"\"" -f4 | tr "\n" " ")"; done
+    [ -n "$2" ] && command -v jq >/dev/null 2>&1 || exit 0
+    for i in $(printf "%s\n" $ids | sort -u); do f="$(transcript "$i")" && tail -c 300000 "$f" | jq -cRn --arg id "$i" "$2" 2>/dev/null; done; exit 0 ;;
   run) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" --bg "$@" </dev/null ;;
   ask) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" -p "$@" </dev/null ;;
-  open) a="$1"; need "$a"; go "$2"; cl "$a" ;;
+  open) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" "$@" ;;
+  receive) need "$1"; go "$2"; p="$(pwd -P)"; t="$(cfg "$1")/projects/$(printf "%s" "$p" | tr -c "A-Za-z0-9" "-")"
+    [ "${#p}" -lt 200 ] || fail "folder path too long"; [ ! -e "$t/$3.jsonl" ] || fail "that session is on this computer already"
+    mkdir -p "$t" && cat > "$t/$3.jsonl" && [ -s "$t/$3.jsonl" ] || fail "could not write the session" ;;
   attach|stop) a="$(owner "$1")" || exit 1; cl "$a" "$do" "$1" ;;
-  logs) a="$(owner "$1")" || exit 1
-    for f in "$(cfg "$a")"/projects/*/"$1"*.jsonl; do [ -f "$f" ] && { cat "$f"; exit 0; }; done; fail "no transcript for $1 yet" ;;
+  logs) f="$(transcript "$1")" || fail "no transcript for $1 yet"
+    if [ -n "$2" ]; then tail -c "$2" "$f"; else cat "$f"; fi ;;
 esac'
+
+# What a session is doing, from the end of its transcript (jq, run on the node).
+NODE_INFO='[inputs | fromjson? | select(.isSidechain != true)] as $r
+  | [$r[] | select(.type == "assistant" and .message.model != "<synthetic>")] as $a | ($a | last) as $l
+  | [$a[].message.content[]? | select(.type == "text" or .type == "tool_use")] as $c | ($c | last) as $t
+  | {details: {($id): {
+      model: $l.message.model, branch: ([$r[].gitBranch // empty] | last), at: ([$r[].timestamp // empty] | last),
+      tokens: ($l.message.usage | if . then (.input_tokens // 0) + (.cache_read_input_tokens // 0) + (.cache_creation_input_tokens // 0) else null end),
+      tool: (if $t.type == "tool_use" then $t.name + " " + (($t.input.description // $t.input.file_path // $t.input.command // $t.input.pattern // "") | tostring | .[0:120]) else null end),
+      text: ([$c[] | select(.type == "text") | .text] | last // "" | .[0:200]),
+      prompt: ([$r[] | select(.type == "last-prompt") | .lastPrompt // empty] | last // "" | .[0:200]) }}}'
 
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }   # quote one word for the node's shell
 node_line()  { [ -f "$NODES_FILE" ] && awk -F'|' -v n="$1" '$1==n' "$NODES_FILE" | head -1 || true; }
 node_names() { [ -f "$NODES_FILE" ] && cut -d'|' -f1 "$NODES_FILE" || true; }
 node_load() { # NAME -> N_HOST N_ACCT N_DIR
-  local l; l="$(node_line "${1:-}")"; [ -n "$l" ] || die "no node named '${1:-}' (see: ccaccounts node list)"
+  local l d; if [ "${1:-}" = local ]; then   # this computer, as the account this session uses
+    N_HOST=local; N_DIR="$PWD"; d="${CLAUDE_CONFIG_DIR:-}"; d="${d##*/.claude-}"
+    if [ -n "$d" ] && [ "$d" != "${CLAUDE_CONFIG_DIR:-}" ] && is_account "$d"; then N_ACCT="$d"; else N_ACCT="$(default_account)"; fi; return; fi
+  l="$(node_line "${1:-}")"; [ -n "$l" ] || die "no node named '${1:-}' (see: ccaccounts node list)"
   IFS='|' read -r _ N_HOST N_ACCT N_DIR <<< "$l"
 }
 node_ssh() { # TTY(0/1) HOST ACTION ARG...
   local tty="$1" host="$2" c a; shift 2
+  if [ "$host" = local ]; then
+    if [ "$tty" = 1 ]; then bash -c "$NODE_SCRIPT" ccaccounts-node "$@"; else bash -c "$NODE_SCRIPT" ccaccounts-node "$@" </dev/null; fi; return; fi
   c="bash -c $(sq "$NODE_SCRIPT") ccaccounts-node"; for a in "$@"; do c="$c $(sq "$a")"; done
   if [ "$tty" = 1 ]; then ssh -t -o ConnectTimeout=10 -- "$host" "$c"
   else ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -- "$host" "$c" </dev/null; fi
 }
 # shellcheck disable=SC2088  # the node expands it
 node_dir() { case "$1" in "$HOME") printf '~' ;; "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }  # an unquoted ~ means the node's home
-node_id() { case "${1:-}" in ""|*[!A-Za-z0-9]*) die "give the agent's ID (see: ccaccounts node agents)" ;; esac; }
+node_id() { case "${1:-}" in ""|*[!A-Za-z0-9-]*|-*) die "give the agent's ID (see: ccaccounts node agents)" ;; esac; }
 
 node_add() { # NAME SSH-TARGET [--account A] [--dir D]
   local name="${1:-}" host="${2:-}" acct=main dir="~" out; [ $# -ge 2 ] || die "usage: ccaccounts node add NAME USER@HOST [--account NAME|main] [--dir FOLDER]"
@@ -976,17 +1021,17 @@ node_list() {
 }
 node_agents() { # [NAME...] [--all] [--json]
   command -v jq >/dev/null 2>&1 || die "this needs jq"
-  local all="" json=0 which="" n t rows; while [ $# -gt 0 ]; do case "$1" in
-    --all) all=--all ;; --json) json=1 ;; -*) die "unknown option: $1" ;; *) which="$which $1" ;; esac; shift; done
+  local all="" json=0 info="" which="" n t rows; while [ $# -gt 0 ]; do case "$1" in
+    --all) all=--all ;; --json) json=1 ;; --details) json=1; info="$NODE_INFO" ;; -*) die "unknown option: $1" ;; *) which="$which $1" ;; esac; shift; done
   [ -n "$which" ] || which="local $(node_names)"
   for n in $which; do [ "$n" = local ] || node_load "$n"; done
   t="$(mktemp -d)"
   for n in $which; do
-    if [ "$n" = local ]; then bash -c "$NODE_SCRIPT" ccaccounts-node agents "$all" > "$t/$n" 2> "$t/$n.err" || echo failed > "$t/$n.bad" &
-    else node_load "$n"; node_ssh 0 "$N_HOST" agents "$all" > "$t/$n" 2> "$t/$n.err" || echo failed > "$t/$n.bad" & fi
+    node_load "$n"; node_ssh 0 "$N_HOST" agents "$all" "$info" > "$t/$n" 2> "$t/$n.err" || echo failed > "$t/$n.bad" &
   done; wait
   # Accounts that share "sessions" list each other's interactive sessions: show each session once.
-  rows="$(for n in $which; do [ -f "$t/$n.bad" ] || jq -c --arg n "$n" '.account as $a | (.sessions // [])[] | . + {node:$n, account:$a}' "$t/$n"; done |
+  rows="$(for n in $which; do [ -f "$t/$n.bad" ] || jq -cs --arg n "$n" '(map(.details // {}) | add // {}) as $d | .[] | .account as $a | (.sessions // [])[]
+      | . + {node:$n, account:$a} + (if $d[.sessionId // ""] then {info: $d[.sessionId]} else {} end)' "$t/$n"; done |
     jq -s 'group_by([.node, .sessionId]) | map(.[0] + {account: (map(.account) | unique | if length > 1 then "shared" else .[0] end)}) | sort_by(.node != "local", .node, .startedAt)')"
   if [ "$json" = 1 ]; then printf '%s\n' "$rows"
   elif [ "$rows" = "[]" ]; then say "No agents running."
@@ -1020,14 +1065,27 @@ node_start() { # run|ask NAME [options] PROMPT
     die "the agent did not start on $n"
   fi
 }
-node_logs() { # NAME ID: the conversation so far, as text
+node_logs() { # NAME ID [--recent]: the conversation so far (or its end), as text
   command -v jq >/dev/null 2>&1 || die "this needs jq"
-  node_load "${1:-}"; node_id "${2:-}"; local out; out="$(node_ssh 0 "$N_HOST" logs "$2")" || exit 1
+  node_load "${1:-}"; node_id "${2:-}"; local out; out="$(node_ssh 0 "$N_HOST" logs "$2" "$([ "${3:-}" != --recent ] || echo 300000)")" || exit 1
   printf '%s\n' "$out" | jq -rR 'fromjson? | select((.type == "user" or .type == "assistant") and (.isMeta | not)) | .type as $t | .message.content
     | if type == "string" then (if $t == "user" then "> " else "" end) + . else .[] |
         if .type == "text" then (if $t == "user" then "> " else "" end) + .text
         elif .type == "tool_use" then "  [" + .name + "] " + ((.input.command // .input.file_path // .input.description // "") | tostring | .[0:150]) else empty end end
     | gsub("[\u0000-\u0008\u000b-\u001f]"; "")'
+}
+node_send() { # NAME SESSION-ID [--account A] [--dir D]: copy a session of this computer to a node
+  local n="${1:-}" id="${2:-}" f="" d g; node_load "$n"; node_id "$id"; [ "$n" != local ] || die "give the node to send it to"; shift 2
+  while [ $# -gt 0 ]; do case "$1" in
+    --account) N_ACCT="${2:?--account needs a name}"; shift 2 ;;
+    --dir) N_DIR="$(node_dir "${2:?--dir needs a folder}")"; shift 2 ;;
+    *) die "unknown option: $1" ;; esac; done
+  for d in "$HOME/.claude" "$HOME"/.claude-*; do for g in "$d"/projects/*/"$id"*.jsonl; do [ -f "$g" ] && { f="$g"; break 2; }; done; done
+  [ -n "$f" ] || die "no session $id on this computer"
+  id="$(basename "$f" .jsonl)"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$N_HOST" "bash -c $(sq "$NODE_SCRIPT") ccaccounts-node receive $(sq "$N_ACCT") $(sq "$N_DIR") $(sq "$id")" < "$f" || die "the session was not sent"
+  say "${G}Sent${N} a copy of the conversation to $n (folder $N_DIR). Files are not copied; the session here is unchanged."
+  say "  Continue there: ccaccounts node open $n --account $N_ACCT --dir $N_DIR --resume $id"
 }
 node_wait() { # NAME ID: until the agent stops working, then its state and the conversation
   command -v jq >/dev/null 2>&1 || die "this needs jq"
@@ -1051,13 +1109,16 @@ cmd_node() {
     wait) node_wait "$@" ;;
     stop) node_load "${1:-}"; node_id "${2:-}"; node_ssh 0 "$N_HOST" stop "$2" ;;
     attach) node_load "${1:-}"; node_id "${2:-}"; node_ssh 1 "$N_HOST" attach "$2" ;;
-    open) n="${1:-}"; node_load "$n"; shift
+    send) node_send "$@" ;;
+    open) n="${1:-}"; node_load "$n"; shift; local more; more=()
       while [ $# -gt 0 ]; do case "$1" in
         --account) N_ACCT="${2:?--account needs a name}"; shift 2 ;;
         --dir) N_DIR="$(node_dir "${2:?--dir needs a folder}")"; shift 2 ;;
+        --resume) node_id "${2:-}"; more=(--resume "$2" ${more[@]+"${more[@]}"}); shift 2 ;;
+        --copy) more=(${more[@]+"${more[@]}"} --fork-session); shift ;;
         *) die "unknown option: $1" ;; esac; done
-      node_ssh 1 "$N_HOST" open "$N_ACCT" "$N_DIR" ;;
-    *) die "unknown: node $sub (add, list, remove, agents, run, ask, logs, wait, attach, stop, open)" ;;
+      node_ssh 1 "$N_HOST" open "$N_ACCT" "$N_DIR" ${more[@]+"${more[@]}"} ;;
+    *) die "unknown: node $sub (add, list, remove, agents, run, ask, logs, wait, attach, stop, open, send)" ;;
   esac
 }
 
@@ -1091,7 +1152,11 @@ Usage:
   ccaccounts node ask NAME PROMPT        Run one there, wait, and print the answer
   ccaccounts node logs|wait|attach|stop NAME ID
                                          Read, wait for, open or stop an agent there
-  ccaccounts node open NAME [--dir D]    Interactive Claude Code there
+  ccaccounts node open NAME [--dir D] [--resume SESSION [--copy]]
+                                         Interactive Claude Code there (--copy: leave the original alone)
+  ccaccounts node send NAME SESSION [--dir D]
+                                         Copy a conversation of this computer there, to go on with it
+                                         (NAME 'local' is this computer, in every command but send)
   ccaccounts update                      Update ccaccounts (git pull or brew upgrade)
   ccaccounts install-skill | uninstall-skill
                                          Add or remove the skill that lets Claude Code run these commands
