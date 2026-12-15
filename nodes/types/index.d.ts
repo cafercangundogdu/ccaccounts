@@ -27,8 +27,11 @@ export type View =
   | { kind: 'new'; node: string }
   | { kind: 'agent'; row: Row; text: string; isStopping: boolean }
 
+/** The agent on a node that answers for a subagent here, by the subagent's id. */
+export type Job = { node: string; id: string; isRunning: boolean }
+
 declare module 'claude-code' {
   interface PluginState {
-    nodes: { snapshot: Shaped<Snapshot>; view: Shaped<View>; model: string; note: string }
+    nodes: { snapshot: Shaped<Snapshot>; view: Shaped<View>; model: string; effort: string; jobs: Shaped<Record<string, Job>>; note: string }
   }
 }

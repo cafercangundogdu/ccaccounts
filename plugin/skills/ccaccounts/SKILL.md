@@ -47,10 +47,12 @@ A node is another computer, reached over SSH, that runs Claude Code agents. Run 
 | Task | Command |
 |---|---|
 | What is running, here and on every node | `ccaccounts node agents` (`--all` adds finished ones, `--json` for parsing) |
-| Start an agent that works on its own | `ccaccounts node run NODE --name SHORT-NAME [--dir FOLDER] [--model M] "PROMPT"` |
-| Hand over a task and wait for the answer, like a subagent | `ccaccounts node ask NODE [--dir FOLDER] "PROMPT"` (run it in the background when it may take minutes) |
+| Start an agent that works on its own | `ccaccounts node run NODE --name SHORT-NAME [--dir FOLDER] [--model M] [--effort low\|medium\|high\|xhigh\|max] "PROMPT"` |
+| Run subagents there, several at once too | the Agent tool with type `nodes:NODE`, if it is listed (the `nodes` plugin) |
+| Hand over a task and wait for the answer, without that plugin | `ccaccounts node ask NODE [--dir FOLDER] "PROMPT"` (run it in the background when it may take minutes) |
 | Wait for an agent, then read it | `ccaccounts node wait NODE ID` (run it in the background when it may take minutes) |
 | Read what an agent did | `ccaccounts node logs NODE ID` |
+| Give an agent that is done its next task | `ccaccounts node continue NODE ID "PROMPT"` |
 | Stop an agent | `ccaccounts node stop NODE ID` |
 | Copy a conversation of this computer to a node | `ccaccounts node send NODE SESSION-ID --dir FOLDER` (the conversation only, not the files; then the user runs the command it prints) |
 | Add / remove a node | `ccaccounts node add NAME USER@HOST --account ACCOUNT --dir FOLDER` / `ccaccounts node remove NAME` |

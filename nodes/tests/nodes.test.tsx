@@ -46,8 +46,9 @@ test('lists, opens, starts and stops agents', async ($, on) => {
   await ui.press({ key: 'cancel' })
   await ui.press({ key: 'new-office' })
   await ui.press({ key: 'model' })
+  await ui.press({ key: 'effort' })
   await ui.input({ key: 'task', text: 'fix -- the "tests"' })
-  expect(did('run', 'office', '--model', 'haiku', '--', 'fix -- the "tests"')).toBe(true)
+  expect(did('run', 'office', '--model', 'haiku', '--effort', 'low', '--', 'fix -- the "tests"')).toBe(true)
 
   // Background agent: its conversation, open in this terminal, stop on the second press.
   await ui.press({ key: 'office-abc12345-x' })
@@ -67,4 +68,39 @@ test('lists, opens, starts and stops agents', async ($, on) => {
   await ui.press({ key: 'send-office' })
   expect(did('send', 'office', 'local-1')).toBe(true)
   await ui.unmount()
+})
+
+test('a nodes:NAME subagent is answered by the agent on the node', async ($, on) => {
+  const ran: string[][] = []
+  on('process.run', (_, e) => {
+    const argv = [...e.argv]
+    ran.push(argv)
+    const noFolder = argv[2] === 'run' && argv.includes('/here')
+    const stdout = argv[2] === 'agents' ? JSON.stringify(ROWS)
+      : argv[2] === 'logs' ? 'Which branch?'
+      : argv[2] === 'run' || argv[2] === 'continue' ? 'Started on office: agent abc12345 (account work)' : ''
+    return { value: { exitCode: noFolder ? 1 : 0, stdout: noFolder ? '' : stdout, stderr: noFolder ? 'no folder /here on this computer' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('clock.now', () => ({ value: 5 }))
+  on('ui.status', () => ({ value: undefined }))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: 'fix it', type: 'nodes:office', status: 'running', kind: 'local_agent', taskStatus: 'running', label: '', startTime: 1, cwd: '/here', tokenCount: 0 }] }) as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+
+  const step = async (turnId: string, text: string) => {
+    await $.turn.start({ turnId, text, agentId: 'a1' })
+    const stream = $.turn.step({ turnId, index: 0, model: 'm', messageCount: 1, agentId: 'a1' })
+    let answer = ''
+    for await (const chunk of stream) if (chunk.kind === 'text') answer += chunk.text
+    return answer
+  }
+  const answer = await step('t1', 'model: opus\neffort: high\nFix it')
+  expect(answer).toContain('Which branch?')
+  expect(answer).toContain('waiting for you')
+  const runs = ran.filter(argv => argv[2] === 'run')
+  // The folder of this computer first, then the node's own.
+  expect(runs.length).toBe(2)
+  expect(runs[1]).toEqual(['ccaccounts', 'node', 'run', 'office', '--name', 'Fix it', '--model', 'opus', '--effort', 'high', '--', 'Fix it'])
+
+  await step('t2', 'The main one')
+  expect(ran.some(argv => argv[2] === 'continue' && argv[4] === 'abc12345' && argv[6] === 'The main one')).toBe(true)
 })

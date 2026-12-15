@@ -163,6 +163,7 @@ ccaccounts node agents                     # this computer and every node, in on
 ccaccounts node run office --name tests "Run the test suite and fix what fails"
 ccaccounts node ask office "Which branch is checked out?"   # waits, prints the answer
 ccaccounts node logs office 1a2b3c4d       # also: wait, attach, stop
+ccaccounts node continue office 1a2b3c4d "Now update the docs"   # same conversation
 ccaccounts node open office                # interactive Claude Code there
 ccaccounts node send office SESSION-ID     # copy a conversation there, to go on with it
 ```

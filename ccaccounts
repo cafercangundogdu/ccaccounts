@@ -953,6 +953,9 @@ case "$do" in
   receive) need "$1"; go "$2"; p="$(pwd -P)"; t="$(cfg "$1")/projects/$(printf "%s" "$p" | tr -c "A-Za-z0-9" "-")"
     [ "${#p}" -lt 200 ] || fail "folder path too long"; [ ! -e "$t/$3.jsonl" ] || fail "that session is on this computer already"
     mkdir -p "$t" && cat > "$t/$3.jsonl" && [ -s "$t/$3.jsonl" ] || fail "could not write the session" ;;
+  continue) a="$(owner "$1")" || exit 1; f="$(transcript "$1")" || fail "no transcript for $1"
+    d="$(grep -o "\"cwd\":\"[^\"]*\"" "$f" | head -1 | cut -d"\"" -f4)"; go "$d"; s="${f##*/}"
+    cl "$a" stop "$1" >/dev/null 2>&1 </dev/null; cl "$a" --bg --resume "${s%.jsonl}" -- "$2" </dev/null ;;
   attach|stop) a="$(owner "$1")" || exit 1; cl "$a" "$do" "$1" ;;
   logs) f="$(transcript "$1")" || fail "no transcript for $1 yet"
     if [ -n "$2" ]; then tail -c "$2" "$f"; else cat "$f"; fi ;;
@@ -1044,12 +1047,12 @@ node_agents() { # [NAME...] [--all] [--json]
   rm -rf "$t"
 }
 node_start() { # run|ask NAME [options] PROMPT
-  local act="$1" n="${2:-}" prompt="" a d out; [ $# -ge 2 ] || die "usage: ccaccounts node $1 NAME [--account A] [--dir D] [--name N] [--model M] [--permission-mode P] PROMPT"
+  local act="$1" n="${2:-}" prompt="" a d out; [ $# -ge 2 ] || die "usage: ccaccounts node $1 NAME [--account A] [--dir D] [--name N] [--model M] [--effort E] [--permission-mode P] PROMPT"
   shift 2; node_load "$n"; a="$N_ACCT"; d="$N_DIR"
   local opts; opts=(--); while [ $# -gt 0 ]; do case "$1" in
     --account) a="${2:?--account needs a name}"; shift 2 ;;
     --dir) d="$(node_dir "${2:?--dir needs a folder}")"; shift 2 ;;
-    --name|--model|--permission-mode) opts=("$1" "${2:?$1 needs a value}" "${opts[@]}"); shift 2 ;;
+    --name|--model|--effort|--permission-mode) opts=("$1" "${2:?$1 needs a value}" "${opts[@]}"); shift 2 ;;
     --) shift; prompt="$*"; break ;;
     -*) die "unknown option: $1 (put -- before a prompt that starts with -)" ;;
     *) prompt="$*"; break ;; esac; done
@@ -1065,8 +1068,19 @@ node_start() { # run|ask NAME [options] PROMPT
     die "the agent did not start on $n"
   fi
 }
-node_logs() { # NAME ID [--recent]: the conversation so far (or its end), as text
+node_continue() { # NAME ID PROMPT: the next task for an agent that is done, in the same conversation
+  [ $# -ge 3 ] || die "usage: ccaccounts node continue NAME ID PROMPT"
+  local n="$1" id="$2" out new; shift 2; [ "$1" != -- ] || shift
+  node_load "$n"; node_id "$id"; [ -n "$*" ] || die "give the agent something to do"
+  out="$(node_ssh 0 "$N_HOST" continue "$id" "$*" 2>&1)" || { printf '%s\n' "$out" >&2; die "the agent did not go on"; }
+  new="$(printf '%s\n' "$out" | sed $'s/\033\\[[0-9;]*m//g' | sed -n 's/^backgrounded · \([A-Za-z0-9]*\).*/\1/p' | head -1)"
+  say "${G}Continued${N} on $n: agent ${B}${new:-$id}${N}"
+}
+node_logs() { # NAME ID [--recent|--answer]: the conversation so far (or its end, or the last answer), as text
   command -v jq >/dev/null 2>&1 || die "this needs jq"
+  if [ "${3:-}" = --answer ]; then
+    node_load "${1:-}"; node_id "${2:-}"; node_ssh 0 "$N_HOST" logs "$2" | jq -rRn '[inputs | fromjson? | select(.type == "assistant" and .isSidechain != true)
+      | [.message.content[]? | select(.type == "text") | .text] | join("\n") | select(. != "")] | last // ""'; return; fi
   node_load "${1:-}"; node_id "${2:-}"; local out; out="$(node_ssh 0 "$N_HOST" logs "$2" "$([ "${3:-}" != --recent ] || echo 300000)")" || exit 1
   printf '%s\n' "$out" | jq -rR 'fromjson? | select((.type == "user" or .type == "assistant") and (.isMeta | not)) | .type as $t | .message.content
     | if type == "string" then (if $t == "user" then "> " else "" end) + . else .[] |
@@ -1106,6 +1120,7 @@ cmd_node() {
     agents|ps) node_agents "$@" ;;
     run|ask) node_start "$sub" "$@" ;;
     logs) node_logs "$@" ;;
+    continue) node_continue "$@" ;;
     wait) node_wait "$@" ;;
     stop) node_load "${1:-}"; node_id "${2:-}"; node_ssh 0 "$N_HOST" stop "$2" ;;
     attach) node_load "${1:-}"; node_id "${2:-}"; node_ssh 1 "$N_HOST" attach "$2" ;;
@@ -1147,10 +1162,11 @@ Usage:
   ccaccounts node list | remove NAME     Your nodes, and whether each is ready
   ccaccounts node agents [NAME...] [--all] [--json]
                                          Agents running here and on every node (--all: finished ones too)
-  ccaccounts node run NAME [--dir D] [--name N] [--model M] PROMPT
+  ccaccounts node run NAME [--dir D] [--name N] [--model M] [--effort E] PROMPT
                                          Start a background agent there (it survives a lost connection)
   ccaccounts node ask NAME PROMPT        Run one there, wait, and print the answer
   ccaccounts node logs|wait|attach|stop NAME ID
+  ccaccounts node continue NAME ID PROMPT   The next task for it, in the same conversation
                                          Read, wait for, open or stop an agent there
   ccaccounts node open NAME [--dir D] [--resume SESSION [--copy]]
                                          Interactive Claude Code there (--copy: leave the original alone)

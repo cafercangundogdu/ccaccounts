@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Info, Node, Row, Snapshot, View } from '../types'
+import type { Info, Job, Node, Row, Snapshot, View } from '../types'
 
 const PANE = 'nodes'
 const LIST: View = { kind: 'list' }
@@ -9,10 +9,14 @@ const EMPTY: Snapshot = { rows: [], nodes: [], error: '', at: 0 }
 const snapshot = atom({ plugin: 'nodes', key: 'snapshot' } as const, EMPTY, { shape: 'snapshot-2' })
 const view = atom({ plugin: 'nodes', key: 'view' } as const, LIST, { shape: 'view-1' })
 const model = atom({ plugin: 'nodes', key: 'model' } as const, 'default')
+const effort = atom({ plugin: 'nodes', key: 'effort' } as const, 'default')
+const jobs = atom({ plugin: 'nodes', key: 'jobs' } as const, {} as Record<string, Job>, { shape: 'jobs-1' })
 const note = atom({ plugin: 'nodes', key: 'note' } as const, '')
 
 const NODES = 'f="${XDG_CONFIG_HOME:-$HOME/.config}/ccaccounts/nodes"; [ ! -f "$f" ] || cat "$f"'
 const MODELS = ['default', 'haiku', 'sonnet', 'opus']
+const EFFORTS = ['default', 'low', 'medium', 'high', 'xhigh', 'max']
+const after = (all: string[], now: string) => all[(all.indexOf(now) + 1) % all.length] ?? 'default'
 
 type Look = { glyph: string; word: string; color?: string; rank: number }
 const LOOKS: Record<string, Look> = {
@@ -150,22 +154,91 @@ const describe = (snap: Snapshot) =>
       .filter(row => row.node !== 'local')
       .map(row => `- ${row.node} ${row.id ?? '(interactive)'} ${look(row.state).word} ${JSON.stringify(row.name)} in ${row.cwd}`),
     snap.error && `Problem: ${snap.error}`,
-    'SendMessage does not reach them. Use: ccaccounts node logs|wait|stop NODE ID, ccaccounts node run NODE PROMPT.',
+    'SendMessage does not reach them. Use: ccaccounts node logs|wait|stop NODE ID, ccaccounts node run NODE PROMPT. To hand one a task as a subagent: the Agent tool, type nodes:NODE.',
   ]
     .filter(Boolean)
     .join('\n')
 
-const proxyPrompt = (node: string) => `You hand one task to a Claude Code agent on the computer "${node}" and report its answer. Do not do the task yourself on this computer.
+// A subagent of type nodes:NODE never calls a model here: each request of its loop is answered by an agent on the node.
+// This prompt is read only if that fails.
+const PROMPT = 'You stand in for an agent on another computer that could not be reached. Do not do the task. Reply only: "The nodes plugin could not reach the other computer."'
+const about = (node: string) =>
+  `Runs a task on the user's other computer "${node}", as a full Claude Code agent there with that computer's files, tools and processor. Use when the user wants work done on ${node}; start several at once for parallel work. It sees nothing of this conversation and none of this computer's files: uncommitted changes here are not there. The model parameter applies. The prompt may start with lines "dir: FOLDER" (default: the same project folder there, if it exists) and "effort: low|medium|high|xhigh|max"; write them only if the user asked for them or the task needs them. To go on with it, send it a message.`
 
-1. Start it with Bash, passing the task complete and unchanged. Use a quoted heredoc so the shell changes nothing:
-ccaccounts node run ${node} --name SHORT-NAME -- "$(cat <<'NODE_TASK'
-THE TASK
-NODE_TASK
-)"
-If the task names a folder there, add --dir FOLDER before the --. It prints the agent's ID.
-2. Wait with Bash, timeout 600000: ccaccounts node wait ${node} ID
-If that times out, run the same wait again: the agent keeps working.
-3. Report the agent's ID, its state, and its final answer in full. "blocked" means it waits for the user: report what it asks. If it failed to start, report the error. Never start it twice.`
+type Wanted = { node: string; prompt: string; model?: string; name: string }
+const wanted: Wanted[] = []
+const texts = new Map<string, string>()
+// Subagents stopped here; one may still be starting its agent there.
+const stopped = new Set<string>()
+const known = new Map<string, string>()
+
+const nodeOf = async ($: EngineInterface, agentId: string) => {
+  const had = known.get(agentId)
+  if (had !== undefined) return had
+  const type = (await $.agent.list()).find(one => one.id === agentId)?.type
+  // A workflow's agents are in no list: tell those by their prompt.
+  const node = type === undefined
+    ? (wanted.find(one => one.prompt === texts.get(agentId))?.node ?? '')
+    : type.startsWith('nodes:') ? type.slice(6) : ''
+  known.set(agentId, node)
+  return node
+}
+
+// A few SSH connections at a time: sshd drops some when many open at once.
+let open = 0
+const queue: (() => void)[] = []
+const ssh = async ($: EngineInterface, args: readonly string[]) => {
+  if (open >= 5) await new Promise<void>(resolve => queue.push(resolve))
+  else open += 1
+  try {
+    return await cli($, args)
+  } finally {
+    const next = queue.shift()
+    if (next) next()
+    else open -= 1
+  }
+}
+
+const HEAD = /^(dir|model|effort):[ \t]*(\S[^\n]*)(?:\n|$)/i
+const parse = (prompt: string) => {
+  const set: Record<string, string> = {}
+  let rest = prompt.trimStart()
+  for (let found = HEAD.exec(rest); found; found = HEAD.exec(rest)) {
+    set[(found[1] ?? '').toLowerCase()] = (found[2] ?? '').trim()
+    rest = rest.slice(found[0].length).trimStart()
+  }
+  return { dir: set.dir, model: set.model, effort: set.effort?.toLowerCase(), task: rest }
+}
+
+// Starts the agent on the node, or gives the one this subagent already has its next task.
+const hand = async ($: EngineInterface, agentId: string, node: string, prompt: string): Promise<{ id: string } | { problem: string }> => {
+  const job = (await read($, jobs))[agentId]
+  const at = wanted.findIndex(one => one.node === node && one.prompt === prompt)
+  const want = at < 0 ? undefined : wanted.splice(at, 1)[0]
+  const { dir, model: named, effort: level, task: text } = parse(prompt)
+  const chosen = want?.model ?? named
+  if (level && !EFFORTS.slice(1).includes(level)) return { problem: `no effort "${level}" (${EFFORTS.slice(1).join(', ')})` }
+  const here = (await $.agent.list()).find(one => one.id === agentId)?.cwd
+  const run = (folder?: string) =>
+    ssh($, [
+      'run', node, '--name', cut(line(want?.name || text), 40),
+      ...(folder ? ['--dir', folder] : []),
+      ...(chosen ? ['--model', chosen] : []),
+      ...(level ? ['--effort', level] : []),
+      '--', text,
+    ])
+  let ran = job ? await ssh($, ['continue', node, job.id, '--', prompt]) : await run(dir ?? here)
+  // The same folder is only a guess: without it there, the node's own folder.
+  if (!job && !ran.ok && !dir && here && /no folder|trust/.test(ran.err)) ran = await run()
+  const id = /agent ([A-Za-z0-9]+)/.exec(ran.out)?.[1]
+  if (!ran.ok || !id) return { problem: line(ran.err) || 'it did not start' }
+  if (stopped.has(agentId)) {
+    await ssh($, ['stop', node, id])
+    return { problem: 'stopped' }
+  }
+  await update($, jobs, all => ({ ...all, [agentId]: { node, id, isRunning: true } }))
+  return { id }
+}
 
 // What is typed in the new-agent form; kept here so a keystroke draws nothing again.
 let task = ''
@@ -180,10 +253,12 @@ const start = async ($: EngineInterface, node: string) => {
   }
   await update($, note, () => `Starting on ${title(node)}…`)
   const picked = await read($, model)
+  const level = await read($, effort)
   const ran = await cli($, [
     'run', node, '--name', cut(line(text), 40),
     ...(folder.trim() ? ['--dir', folder.trim()] : []),
     ...(picked === 'default' ? [] : ['--model', picked]),
+    ...(level === 'default' ? [] : ['--effort', level]),
     '--', text,
   ])
   if (!ran.ok) {
@@ -203,10 +278,10 @@ export const register: Register = on => {
     for (const { name } of await listNodes($)) {
       await $.agent.register({
         name,
-        description: `Runs a task on the user's other computer "${name}" (its own files and tools) and reports the answer. Use when the user wants work done on ${name}. Give it a complete prompt with the folder: it sees nothing of this conversation.`,
-        prompt: proxyPrompt(name),
-        tools: ['Bash'],
-        model: 'haiku',
+        description: about(name),
+        prompt: PROMPT,
+        tools: [],
+        model: 'inherit',
       })
     }
     void refresh($)
@@ -222,6 +297,73 @@ export const register: Register = on => {
     })
 
     return started
+  })
+
+  on('agent.spawn', async ($, e, next) => {
+    if (e.subagentType.startsWith('nodes:') && !e.resume) {
+      wanted.push({ node: e.subagentType.slice(6), prompt: e.prompt, name: e.description, ...(e.model ? { model: e.model } : {}) })
+    }
+    return next(e)
+  })
+
+  on('turn.start', ($, e, next) => {
+    if (e.agentId !== undefined) {
+      texts.set(e.agentId, e.text)
+      stopped.delete(e.agentId)
+    }
+    return next(e)
+  })
+
+  on('turn.step', async function* ($, e, next) {
+    const agentId = e.agentId
+    const node = agentId === undefined ? '' : await nodeOf($, agentId)
+    if (agentId === undefined || !node) return yield* next(e)
+
+    const prompt = texts.get(agentId) ?? ''
+    let answer = ''
+    const started = prompt ? await hand($, agentId, node, prompt) : { problem: 'no task came with this turn' }
+    if ('problem' in started) {
+      answer = `Nothing ran on ${node}: ${started.problem}`
+    } else {
+      const { id } = started
+      yield { kind: 'thinking', index: 0, text: `Agent ${id} on ${node}\n` }
+      // A read that began before the start may miss it, so let that one end first.
+      await refresh($)
+      let shown = ''
+      let missed = 0
+      let row: Row | undefined
+      while (!next.signal.aborted) {
+        await refresh($)
+        row = (await read($, snapshot)).rows.find(one => one.node === node && one.id === id)
+        missed = row ? 0 : missed + 1
+        if (row ? look(row.state).rank !== 1 : missed > 20) break
+        const now = row ? doing(row) : ''
+        if (now && now !== shown) {
+          shown = now
+          yield { kind: 'thinking', index: 0, text: `${now}\n` }
+        }
+        await $.process.run(['sleep', '4'])
+      }
+      if (next.signal.aborted) return
+      const said = await ssh($, ['logs', node, id, '--answer'])
+      const state = row ? look(row.state).word : `out of reach; it may still be running. Read it later: ccaccounts node logs ${node} ${id}`
+      answer = `${said.out || (said.ok ? '(no answer)' : why(said))}\n\n[${node} agent ${id}: ${state}${row ? `, in ${row.cwd}` : ''}]`
+      await update($, jobs, all => ({ ...all, [agentId]: { node, id, isRunning: false } }))
+    }
+    yield { kind: 'text', index: 1, text: answer }
+    yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+    return { turnId: e.turnId, index: e.index, answer, toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+
+  // Stopping the subagent here stops its agent there.
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId !== undefined) {
+      texts.delete(e.agentId)
+      if (e.isAborted) stopped.add(e.agentId)
+      const job = e.isAborted ? (await read($, jobs))[e.agentId] : undefined
+      if (job?.isRunning) void ssh($, ['stop', job.node, job.id]).then(() => refresh($))
+    }
+    return next(e)
   })
 
   on('command.run', { command: 'nodes' }, async $ => {
@@ -255,6 +397,7 @@ export const register: Register = on => {
 
     if (at.kind === 'new') {
       const picked = await read($, model)
+      const level = await read($, effort)
       const home = at.node === 'local' ? "this session's folder" : (snap.nodes.find(node => node.name === at.node)?.dir ?? '')
       return (
         <Box flexDirection="column">
@@ -296,12 +439,9 @@ export const register: Register = on => {
               }}
             />
           </Box>
-          <Box gap={1} marginTop={1}>
-            <Button
-              key="model"
-              label={`Model: ${picked}`}
-              onPress={() => update($, model, now => MODELS[(MODELS.indexOf(now) + 1) % MODELS.length] ?? 'default')}
-            />
+          <Box gap={1} flexWrap="wrap" marginTop={1}>
+            <Button key="model" label={`Model: ${picked}`} onPress={() => update($, model, now => after(MODELS, now))} />
+            <Button key="effort" label={`Effort: ${level}`} onPress={() => update($, effort, now => after(EFFORTS, now))} />
             <Button key="start" label="Start" variant="primary" onPress={() => start($, at.node)} />
             <Button key="cancel" label="Cancel" onPress={() => go($, LIST, `new-${at.node}`)} />
           </Box>
