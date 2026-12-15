@@ -5,17 +5,18 @@ const PANE = {
   props: { title: 'Nodes', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
 } as const
 const ROWS = [
-  { node: 'local', name: 'here', status: 'busy', kind: 'interactive', account: 'shared', cwd: '/h', startedAt: 1 },
-  { node: 'office', id: 'abc12345', name: 'tests', state: 'blocked', kind: 'background', account: 'work', cwd: '/w', startedAt: 2 },
+  { node: 'local', name: 'here', status: 'busy', kind: 'interactive', account: 'shared', cwd: '/h', startedAt: 1, sessionId: 'local-1', info: { tool: 'Bash run the tests', model: 'claude-fable-5-2' } },
+  { node: 'office', id: 'abc12345', name: 'tests', state: 'blocked', kind: 'background', account: 'work', cwd: '/w', startedAt: 2, sessionId: 'abc12345-x', info: { text: 'Which branch?' } },
 ]
 
-test('lists nodes, opens logs, stops only on the second press, starts an agent', async ($, on) => {
-  const ran: string[][] = []
+test('lists, opens, starts and stops agents', async ($, on) => {
+  const ran: { argv: string[]; isTerminal: boolean }[] = []
+  const did = (...args: string[]) => ran.some(one => args.every(arg => one.argv.includes(arg)))
   const agents: string[] = []
   on('process.run', (_, e) => {
     const argv = [...e.argv]
-    ran.push(argv)
-    const stdout = argv[0] === 'sh' ? 'office\n' : argv[2] === 'agents' ? JSON.stringify(ROWS) : argv[2] === 'logs' ? '> hi\nall done' : ''
+    ran.push({ argv, isTerminal: e.init?.terminal === true })
+    const stdout = argv[0] === 'sh' ? 'office|me@box|work|~/code\n' : argv[2] === 'agents' ? JSON.stringify(ROWS) : argv[2] === 'logs' ? '> hi\nall done' : ''
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('command.register', () => ({ value: { command: 'nodes' } }))
@@ -32,17 +33,38 @@ test('lists nodes, opens logs, stops only on the second press, starts an agent',
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   expect(agents).toEqual(['office'])
   const listed = await $.tool.call({ tool: 'ListAgents' })
-  expect(listed.context?.join('\n')).toContain('office abc12345 blocked')
+  expect(listed.context?.join('\n')).toContain('office abc12345 waiting for you')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /here/ })).toBeDefined()
-  await ui.input({ key: 'run-office', text: 'fix -- the "tests"' })
-  expect(ran.some(a => a[2] === 'run' && a[3] === 'office' && a.at(-1) === 'fix -- the "tests"')).toBe(true)
-  await ui.press({ key: 'office-abc12345' })
+  expect(await ui.find({ type: 'Text', text: /Bash run the tests/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /waiting for you: Which branch/ })).toBeDefined()
+
+  // A new agent, here and on the node; an empty task says so.
+  await ui.press({ key: 'new-local' })
+  await ui.press({ key: 'start' })
+  expect(await ui.find({ type: 'Text', text: /Write the task first/ })).toBeDefined()
+  await ui.press({ key: 'cancel' })
+  await ui.press({ key: 'new-office' })
+  await ui.press({ key: 'model' })
+  await ui.input({ key: 'task', text: 'fix -- the "tests"' })
+  expect(did('run', 'office', '--model', 'haiku', '--', 'fix -- the "tests"')).toBe(true)
+
+  // Background agent: its conversation, open in this terminal, stop on the second press.
+  await ui.press({ key: 'office-abc12345-x' })
   expect(await ui.find({ type: 'Text', text: /all done/ })).toBeDefined()
+  await ui.press({ key: 'open' })
+  expect(ran.some(one => one.isTerminal && one.argv[2] === 'attach' && one.argv[4] === 'abc12345')).toBe(true)
   await ui.press({ key: 'stop' })
-  expect(ran.some(a => a[2] === 'stop')).toBe(false)
+  expect(did('stop')).toBe(false)
   await ui.press({ key: 'stop' })
-  expect(ran.some(a => a[2] === 'stop' && a[4] === 'abc12345')).toBe(true)
+  expect(did('stop', 'office', 'abc12345')).toBe(true)
+
+  // A session open elsewhere: a copy, or sent to a node.
+  await ui.press({ key: 'local-local-1' })
+  expect(await ui.find({ key: 'stop' })).toBeUndefined()
+  await ui.press({ key: 'open' })
+  expect(did('open', 'local', '--resume', 'local-1', '--copy')).toBe(true)
+  await ui.press({ key: 'send-office' })
+  expect(did('send', 'office', 'local-1')).toBe(true)
   await ui.unmount()
 })
