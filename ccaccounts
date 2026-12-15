@@ -889,6 +889,178 @@ cmd_default() { # [NAME|main] [--off]
   say "  ${D}Scripts, IDE extensions and the Claude Desktop app still use the main account.${N}"
 }
 
+# ---------------------------------------------------------------------------------------------
+# Nodes: other computers, reached over SSH, that run Claude Code agents for you.
+# One line per node in $NODES_FILE:  NAME|SSH-TARGET|ACCOUNT|FOLDER   ("main" = the plain claude command)
+# Everything goes over your own ssh. The agents are Claude Code background sessions on the node, so they
+# keep running after ssh disconnects.
+# ---------------------------------------------------------------------------------------------
+NODES_FILE="$STATE_DIR/nodes"
+
+# Runs on the node (and on this computer for the "local" rows). Commands sent over ssh do not read ~/.zshrc,
+# so find claude here. $1 is what to do.
+NODE_SCRIPT='
+for d in "$HOME"/.nvm/versions/node/*/bin /usr/local/bin /opt/homebrew/bin "$HOME/.local/bin"; do
+  [ -d "$d" ] && PATH="$d:$PATH"; done
+export PATH; unset CLAUDE_CONFIG_DIR
+fail() { echo "$*" >&2; exit 1; }
+accts() { echo main; for f in "$HOME"/.claude-*/.ccaccounts.conf; do [ -f "$f" ] || continue; f="${f%/.ccaccounts.conf}"; echo "${f##*/.claude-}"; done; }
+cl() { a="$1"; shift; if [ "$a" = main ]; then command claude "$@"; else "claude-$a" "$@"; fi; }
+has() { if [ "$1" = main ]; then command -v claude; else command -v "claude-$1"; fi >/dev/null 2>&1; }
+cfg() { if [ "$1" = main ]; then echo "$HOME/.claude"; else echo "$HOME/.claude-$1"; fi; }
+need() { has "$1" || fail "no account \"$1\" on this computer (accounts: $(accts | tr "\n" " "))"; }
+go() { case "$1" in "~") d="$HOME" ;; "~/"*) d="$HOME/${1#??}" ;; *) d="$1" ;; esac; cd "$d" 2>/dev/null || fail "no folder $1 on this computer"; }
+owner() { for a in $(accts); do has "$a" || continue; cl "$a" agents --json --all 2>/dev/null </dev/null | tr -d " " | grep -q "\"id\":\"$1\"" && { echo "$a"; return; }; done; fail "no background agent $1 on this computer"; }
+do="$1"; shift
+case "$do" in
+  check)
+    need "$1"; go "$2"; v="$(cl "$1" --version 2>/dev/null </dev/null)"; echo "$(uname -sm), Claude Code ${v%% *}"
+    cl "$1" auth status 2>/dev/null </dev/null | tr -d " " | grep -q "\"loggedIn\":true" || fail "account \"$1\" is not signed in there" ;;
+  agents)
+    command -v claude >/dev/null 2>&1 || fail "claude not found"
+    for a in $(accts); do has "$a" || continue
+      out="$(cl "$a" agents --json $1 2>/dev/null </dev/null)"; case "$out" in "["*) ;; *) out=null ;; esac
+      printf "{\"account\":\"%s\",\"sessions\":%s}\n" "$a" "$out"; done ;;
+  run) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" --bg "$@" </dev/null ;;
+  ask) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" -p "$@" </dev/null ;;
+  open) a="$1"; need "$a"; go "$2"; cl "$a" ;;
+  attach|stop) a="$(owner "$1")" || exit 1; cl "$a" "$do" "$1" ;;
+  logs) a="$(owner "$1")" || exit 1
+    for f in "$(cfg "$a")"/projects/*/"$1"*.jsonl; do [ -f "$f" ] && { cat "$f"; exit 0; }; done; fail "no transcript for $1 yet" ;;
+esac'
+
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }   # quote one word for the node's shell
+node_line()  { [ -f "$NODES_FILE" ] && awk -F'|' -v n="$1" '$1==n' "$NODES_FILE" | head -1 || true; }
+node_names() { [ -f "$NODES_FILE" ] && cut -d'|' -f1 "$NODES_FILE" || true; }
+node_load() { # NAME -> N_HOST N_ACCT N_DIR
+  local l; l="$(node_line "${1:-}")"; [ -n "$l" ] || die "no node named '${1:-}' (see: ccaccounts node list)"
+  IFS='|' read -r _ N_HOST N_ACCT N_DIR <<< "$l"
+}
+node_ssh() { # TTY(0/1) HOST ACTION ARG...
+  local tty="$1" host="$2" c a; shift 2
+  c="bash -c $(sq "$NODE_SCRIPT") ccaccounts-node"; for a in "$@"; do c="$c $(sq "$a")"; done
+  if [ "$tty" = 1 ]; then ssh -t -o ConnectTimeout=10 -- "$host" "$c"
+  else ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -- "$host" "$c" </dev/null; fi
+}
+# shellcheck disable=SC2088  # the node expands it
+node_dir() { case "$1" in "$HOME") printf '~' ;; "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }  # an unquoted ~ means the node's home
+node_id() { case "${1:-}" in ""|*[!A-Za-z0-9]*) die "give the agent's ID (see: ccaccounts node agents)" ;; esac; }
+
+node_add() { # NAME SSH-TARGET [--account A] [--dir D]
+  local name="${1:-}" host="${2:-}" acct=main dir="~" out; [ $# -ge 2 ] || die "usage: ccaccounts node add NAME USER@HOST [--account NAME|main] [--dir FOLDER]"
+  shift 2
+  while [ $# -gt 0 ]; do case "$1" in
+    --account) acct="${2:?--account needs a name}"; shift 2 ;;
+    --dir) dir="$(node_dir "${2:?--dir needs a folder}")"; shift 2 ;;
+    *) die "unknown option: $1" ;; esac; done
+  case "$name" in local|""|-*|*[!a-z0-9-]*) die "a node name uses lowercase letters, digits and - ('local' is this computer)" ;; esac
+  case "$host" in ""|-*|*[!A-Za-z0-9@._:-]*) die "not an ssh target: $host" ;; esac
+  case "$acct" in ""|-*|*[!a-z0-9-]*) die "not an account name: $acct" ;; esac
+  case "$dir" in *'|'*|*$'\n'*) die "not a usable folder: $dir" ;; esac
+  [ -z "$(node_line "$name")" ] || die "node '$name' exists already (ccaccounts node remove $name)"
+  out="$(node_ssh 0 "$host" check "$acct" "$dir")" || die "'$host' is not ready, nothing was added. Needed: ssh with a key (no password), Claude Code installed, the account signed in."
+  mkdir -p "$STATE_DIR"; printf '%s|%s|%s|%s\n' "$name" "$host" "$acct" "$dir" >> "$NODES_FILE"
+  say "${G}Added${N} node ${B}$name${N}: $host ($out), account $acct, folder $dir"
+}
+node_remove() {
+  node_load "${1:-}"; local rest; rest="$(awk -F'|' -v n="$1" '$1!=n' "$NODES_FILE")"
+  if [ -n "$rest" ]; then printf '%s\n' "$rest" > "$NODES_FILE"; else rm -f "$NODES_FILE"; fi
+  say "Removed node '$1'. Nothing changed on $N_HOST; agents there keep running."
+}
+node_list() {
+  local n out; [ -n "$(node_names)" ] || { say "No nodes yet. Add one: ccaccounts node add NAME USER@HOST"; return; }
+  for n in $(node_names); do node_load "$n"
+    if out="$(node_ssh 0 "$N_HOST" check "$N_ACCT" "$N_DIR" 2>&1)"; then out="${G}ready${N} ($out)"; else out="${R}not ready${N} ($(printf '%s' "$out" | tail -1))"; fi
+    say "${B}$n${N}  $N_HOST  account $N_ACCT  folder $N_DIR  $out"
+  done
+}
+node_agents() { # [NAME...] [--all] [--json]
+  command -v jq >/dev/null 2>&1 || die "this needs jq"
+  local all="" json=0 which="" n t rows; while [ $# -gt 0 ]; do case "$1" in
+    --all) all=--all ;; --json) json=1 ;; -*) die "unknown option: $1" ;; *) which="$which $1" ;; esac; shift; done
+  [ -n "$which" ] || which="local $(node_names)"
+  for n in $which; do [ "$n" = local ] || node_load "$n"; done
+  t="$(mktemp -d)"
+  for n in $which; do
+    if [ "$n" = local ]; then bash -c "$NODE_SCRIPT" ccaccounts-node agents "$all" > "$t/$n" 2> "$t/$n.err" || echo failed > "$t/$n.bad" &
+    else node_load "$n"; node_ssh 0 "$N_HOST" agents "$all" > "$t/$n" 2> "$t/$n.err" || echo failed > "$t/$n.bad" & fi
+  done; wait
+  # Accounts that share "sessions" list each other's interactive sessions: show each session once.
+  rows="$(for n in $which; do [ -f "$t/$n.bad" ] || jq -c --arg n "$n" '.account as $a | (.sessions // [])[] | . + {node:$n, account:$a}' "$t/$n"; done |
+    jq -s 'group_by([.node, .sessionId]) | map(.[0] + {account: (map(.account) | unique | if length > 1 then "shared" else .[0] end)}) | sort_by(.node != "local", .node, .startedAt)')"
+  if [ "$json" = 1 ]; then printf '%s\n' "$rows"
+  elif [ "$rows" = "[]" ]; then say "No agents running."
+  else
+    { printf 'NODE\tID\tSTATE\tKIND\tACCOUNT\tSTARTED\tNAME\tFOLDER\n'
+      printf '%s' "$rows" | jq -r '.[] | [.node, (.id // "-"), (.state // .status // "-"), (.kind // "-"), .account, ((.startedAt // 0) / 1000 | strflocaltime("%d.%m %H:%M")), ((.name // "-") | gsub("[[:cntrl:]]"; " ") | .[0:44]), (.cwd // "-")] | join("\t")'
+    } | column -t -s $'\t'
+  fi
+  for n in $which; do [ ! -f "$t/$n.bad" ] || warn "$n: $(tail -1 "$t/$n.err")"; done
+  rm -rf "$t"
+}
+node_start() { # run|ask NAME [options] PROMPT
+  local act="$1" n="${2:-}" prompt="" a d out; [ $# -ge 2 ] || die "usage: ccaccounts node $1 NAME [--account A] [--dir D] [--name N] [--model M] [--permission-mode P] PROMPT"
+  shift 2; node_load "$n"; a="$N_ACCT"; d="$N_DIR"
+  local opts; opts=(--); while [ $# -gt 0 ]; do case "$1" in
+    --account) a="${2:?--account needs a name}"; shift 2 ;;
+    --dir) d="$(node_dir "${2:?--dir needs a folder}")"; shift 2 ;;
+    --name|--model|--permission-mode) opts=("$1" "${2:?$1 needs a value}" "${opts[@]}"); shift 2 ;;
+    --) shift; prompt="$*"; break ;;
+    -*) die "unknown option: $1 (put -- before a prompt that starts with -)" ;;
+    *) prompt="$*"; break ;; esac; done
+  [ -n "$prompt" ] || die "give the agent something to do"
+  if [ "$act" = ask ]; then node_ssh 0 "$N_HOST" ask "$a" "$d" "${opts[@]}" "$prompt"; return; fi
+  if out="$(node_ssh 0 "$N_HOST" run "$a" "$d" "${opts[@]}" "$prompt" 2>&1)"; then
+    out="$(printf '%s\n' "$out" | sed $'s/\033\\[[0-9;]*m//g' | sed -n 's/^backgrounded · \([A-Za-z0-9]*\).*/\1/p' | head -1)"
+    say "${G}Started${N} on $n${out:+: agent ${B}$out${N}} (account $a, folder $d)"
+    [ -z "$out" ] || say "  ccaccounts node logs $n $out  |  node attach $n $out  |  node stop $n $out"
+  else
+    printf '%s\n' "$out" >&2
+    case "$out" in *"not trusted"*) die "trust that folder once: run 'ccaccounts node open $n --account $a --dir $d' in a terminal and accept" ;; esac
+    die "the agent did not start on $n"
+  fi
+}
+node_logs() { # NAME ID: the conversation so far, as text
+  command -v jq >/dev/null 2>&1 || die "this needs jq"
+  node_load "${1:-}"; node_id "${2:-}"; local out; out="$(node_ssh 0 "$N_HOST" logs "$2")" || exit 1
+  printf '%s\n' "$out" | jq -rR 'fromjson? | select((.type == "user" or .type == "assistant") and (.isMeta | not)) | .type as $t | .message.content
+    | if type == "string" then (if $t == "user" then "> " else "" end) + . else .[] |
+        if .type == "text" then (if $t == "user" then "> " else "" end) + .text
+        elif .type == "tool_use" then "  [" + .name + "] " + ((.input.command // .input.file_path // .input.description // "") | tostring | .[0:150]) else empty end end
+    | gsub("[\u0000-\u0008\u000b-\u001f]"; "")'
+}
+node_wait() { # NAME ID: until the agent stops working, then its state and the conversation
+  command -v jq >/dev/null 2>&1 || die "this needs jq"
+  node_load "${1:-}"; node_id "${2:-}"; local st bad=0
+  while :; do
+    if st="$("$SELF" node agents "$1" --all --json 2>/dev/null | jq -r --arg id "$2" '.[] | select(.id == $id) | .state // .status')" && [ -n "$st" ]; then bad=0
+    else bad=$((bad+1)); [ "$bad" -lt 3 ] || die "cannot see agent $2 on $1 (it may still be running; try: ccaccounts node agents $1 --all)"; fi
+    case "$st" in working|busy|"") sleep 5 ;; *) break ;; esac
+  done
+  say "state: $st"; node_logs "$1" "$2"
+}
+cmd_node() {
+  local sub="${1:-list}" n; [ $# -gt 0 ] && shift
+  case "$sub" in
+    add) node_add "$@" ;;
+    list|ls) node_list ;;
+    remove|rm) node_remove "$@" ;;
+    agents|ps) node_agents "$@" ;;
+    run|ask) node_start "$sub" "$@" ;;
+    logs) node_logs "$@" ;;
+    wait) node_wait "$@" ;;
+    stop) node_load "${1:-}"; node_id "${2:-}"; node_ssh 0 "$N_HOST" stop "$2" ;;
+    attach) node_load "${1:-}"; node_id "${2:-}"; node_ssh 1 "$N_HOST" attach "$2" ;;
+    open) n="${1:-}"; node_load "$n"; shift
+      while [ $# -gt 0 ]; do case "$1" in
+        --account) N_ACCT="${2:?--account needs a name}"; shift 2 ;;
+        --dir) N_DIR="$(node_dir "${2:?--dir needs a folder}")"; shift 2 ;;
+        *) die "unknown option: $1" ;; esac; done
+      node_ssh 1 "$N_HOST" open "$N_ACCT" "$N_DIR" ;;
+    *) die "unknown: node $sub (add, list, remove, agents, run, ask, logs, wait, attach, stop, open)" ;;
+  esac
+}
+
 usage() {
   cat <<EOF
 ccaccounts $VERSION: several Claude Code accounts at once, each with its own sign-in.
@@ -906,9 +1078,20 @@ Usage:
                                               Copy MCP servers again
   ccaccounts doctor [--fix]              Check and repair
   ccaccounts remove NAME [--delete-data] Remove the command (and optionally the account's data)
-  ccaccounts default [NAME|main] [--off] Which account plain `claude` opens (no NAME: show it)
+  ccaccounts default [NAME|main] [--off] Which account plain 'claude' opens (no NAME: show it)
   ccaccounts usage [NAME...]             Plan usage (session / weekly limits) of every account
   ccaccounts items                       What can be shared
+  ccaccounts node add NAME USER@HOST [--account A] [--dir D]
+                                         Add another computer (over SSH) that runs agents for you
+  ccaccounts node list | remove NAME     Your nodes, and whether each is ready
+  ccaccounts node agents [NAME...] [--all] [--json]
+                                         Agents running here and on every node (--all: finished ones too)
+  ccaccounts node run NAME [--dir D] [--name N] [--model M] PROMPT
+                                         Start a background agent there (it survives a lost connection)
+  ccaccounts node ask NAME PROMPT        Run one there, wait, and print the answer
+  ccaccounts node logs|wait|attach|stop NAME ID
+                                         Read, wait for, open or stop an agent there
+  ccaccounts node open NAME [--dir D]    Interactive Claude Code there
   ccaccounts update                      Update ccaccounts (git pull or brew upgrade)
   ccaccounts install-skill | uninstall-skill
                                          Add or remove the skill that lets Claude Code run these commands
@@ -937,6 +1120,7 @@ main() {
     usage) cmd_usage "$@" ;;
     default) cmd_default "$@" ;;
     items) print_items_table ;;
+    node|nodes) cmd_node "$@" ;;
     update|upgrade) cmd_update ;;
     post-update) cmd_post_update "$@" ;;
     install-skill) cmd_install_skill ;;

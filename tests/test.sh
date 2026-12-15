@@ -131,6 +131,45 @@ run default work
 run default main --off
 ! grep -qF 'ccaccounts default account' "$HOME/.zshrc" && ok || fail "--off removes the function"
 run default work
+# --- nodes (a stand-in ssh that runs the command in another HOME)
+NH="$T/nodehome"; mkdir -p "$NH/work dir" "$NH/.claude/projects/p" "$NH/.local/bin"
+cat > "$T/fakebin/ssh" <<'S'
+#!/bin/sh
+for c in "$@"; do host="$prev"; prev="$c"; done
+[ "$host" = me@down ] && { echo "ssh: no route" >&2; exit 255; }
+cd "$NODE_HOME" && HOME="$NODE_HOME" exec sh -c "$c"
+S
+cat > "$NH/.local/bin/claude" <<'S'
+#!/bin/sh
+case "$1 $2" in
+  "--version "*) echo "2.1.347 (Claude Code)" ;;
+  "auth status") echo '{ "loggedIn": true }' ;;
+  "agents --json") echo '[{"id":"abc12345","sessionId":"abc12345-x","kind":"background","state":"working","name":"job","cwd":"/w","startedAt":1}]' ;;
+  "--bg "*) printf 'DIR=%s\n' "$(pwd)" > "$HOME/ran"; for a in "$@"; do printf '[%s]\n' "$a" >> "$HOME/ran"; done; echo "backgrounded · abc12345 · job" ;;
+  "-p "*) for a in "$@"; do last="$a"; done; echo "ANSWER $last" ;;
+  "stop "*) echo "stopped $2" ;;
+esac
+S
+chmod +x "$T/fakebin/ssh" "$NH/.local/bin/claude"; export NODE_HOME="$NH"
+printf '%s\n' '{"type":"user","message":{"content":"hello"}}' '{"type":"assistant","message":{"content":[{"type":"text","text":"all done"}]}}' > "$NH/.claude/projects/p/abc12345-x.jsonl"
+run node add office me@box --dir "$HOME/work dir"
+grep -qxF 'office|me@box|main|~/work dir' "$HOME/.config/ccaccounts/nodes" && ok || fail "node add saves the node; this home becomes the node's home"
+if run node add down me@down; then fail "unreachable node added"; else ok; fi
+if run node add evil -oProxyCommand=x; then fail "ssh option accepted as a host"; else ok; fi
+if run node add other me@box --account nosuch; then fail "node with an unknown account"; else ok; fi
+"$CA" node agents office > "$T/out" 2>&1; grep -q '^office *abc12345 *working' "$T/out" && ok || fail "node agents lists the node's agents"
+PROMPT="it's \"q\" \$HOME; touch pwned ğ"
+"$CA" node run office --name job "$PROMPT" > "$T/out" 2>&1; grep -q 'agent abc12345' "$T/out" && ok || fail "node run reports the agent"
+grep -qF "[$PROMPT]" "$NH/ran" && grep -q 'DIR=.*/work dir$' "$NH/ran" && [ ! -e "$NH/work dir/pwned" ] && ok || fail "the prompt reaches the node unchanged"
+[ "$("$CA" node ask office "$PROMPT")" = "ANSWER $PROMPT" ] && ok || fail "node ask prints the answer"
+[ "$("$CA" node logs office abc12345)" = "> hello"$'\n'"all done" ] && ok || fail "node logs shows the conversation"
+sed 's/"working"/"done"/' "$NH/.local/bin/claude" > "$T/c" && cat "$T/c" > "$NH/.local/bin/claude"
+[ "$("$CA" node wait office abc12345)" = "state: done"$'\n'"> hello"$'\n'"all done" ] && ok || fail "node wait"
+[ "$("$CA" node stop office abc12345)" = "stopped abc12345" ] && ok || fail "node stop"
+if run node stop office 'x;id'; then fail "bad agent id accepted"; else ok; fi
+run node remove office
+[ ! -e "$HOME/.config/ccaccounts/nodes" ] && ok || fail "node remove"
+
 run uninstall-skill
 [ ! -e "$HOME/.claude/skills/ccaccounts" ] && ok || fail "uninstall-skill removes the link"
 run uninstall --all
