@@ -42,7 +42,7 @@ Names use lowercase letters, digits and `-`.
 
 ## Nodes: agents on the user's other computers
 
-A node is another computer, reached over SSH, that runs Claude Code agents. Run `ccaccounts node list` for the names.
+A node is another computer, reached over SSH, that runs Claude Code agents. Run `ccaccounts node list` for the names. For a live screen of agents, nodes, accounts and usage, tell the user to run `ccaccounts ui` in a terminal (you cannot use it).
 
 | Task | Command |
 |---|---|

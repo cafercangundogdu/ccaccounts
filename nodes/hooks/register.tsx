@@ -102,7 +102,7 @@ const load = async ($: EngineInterface) => {
     await update($, snapshot, old => ({ rows: rows ?? old.rows, nodes, error: ran.err || (rows ? '' : 'could not read the agents'), at }))
     const there = (rows ?? []).filter(row => row.node !== 'local' && isLive(row))
     const waiting = there.filter(row => look(row.state).rank === 0).length
-    $.ui.status(there.length ? `nodes: ${there.length} active${waiting ? `, ${waiting} waiting for you` : ''} (/nodes)` : undefined)
+    $.ui.status(there.length ? `nodes: ${there.length} active${waiting ? `, ${waiting} waiting for you` : ''} (ctrl+x n)` : undefined)
   } catch (error) {
     $.ui.log(`nodes: ${String(error)}`, { to: 'debug' })
   }
@@ -145,6 +145,15 @@ const enter = async ($: EngineInterface, args: string[], surface: string) => {
   } catch (error) {
     await update($, note, () => `Could not open it here (${line(String(error))}). In a terminal: ${command.join(' ')}`)
   }
+}
+
+// Opens the pane, or closes it when it is open.
+const toggle = async ($: EngineInterface) => {
+  if ((await $.ui.panes()).some(pane => pane.id === PANE && pane.isPlaced)) return $.ui.close({ id: PANE })
+  await update($, view, () => LIST)
+  await update($, note, () => '')
+  await $.ui.open({ id: PANE, title: 'Nodes', focus: true })
+  void refresh($)
 }
 
 const describe = (snap: Snapshot) =>
@@ -274,7 +283,7 @@ const start = async ($: EngineInterface, node: string) => {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    await $.command.register({ name: 'nodes', description: 'Agents on this computer and on your nodes, live in a pane' })
+    await $.command.register({ name: 'nodes', description: 'Agents on this computer and on your nodes, live in a pane (ctrl+x n)', immediate: true })
     for (const { name } of await listNodes($)) {
       await $.agent.register({
         name,
@@ -367,13 +376,16 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'nodes' }, async $ => {
-    await update($, view, () => LIST)
-    await update($, note, () => '')
-    await $.ui.open({ id: PANE, title: 'Nodes', focus: true })
-    void refresh($)
-
-    return { text: 'Nodes pane opened.' }
+    await toggle($)
+    return {}
   })
+
+  for (const component of ['Prompt', 'Pane'] as const) {
+    on('ui.key', { component, key: 'ctrl+x n' }, $ => {
+      void toggle($)
+      return {}
+    })
+  }
 
   on('tool.call', { tool: 'ListAgents' }, async ($, e, next) => {
     const ran = await next(e)

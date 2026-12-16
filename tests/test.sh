@@ -15,6 +15,9 @@ CA="$ROOT/ccaccounts"
 pass=0; fail() { echo "FAIL: $*"; exit 1; }; ok() { pass=$((pass+1)); }
 run() { "$CA" "$@" </dev/null >/dev/null 2>&1; }
 
+# --- the screen (ui.py), with a made-up ccaccounts behind it
+python3 "$ROOT/tests/ui_test.py" > "$T/ui.out" 2>&1 && ok || { cat "$T/ui.out"; fail "ui_test.py"; }
+
 # --- group main (shares with ~/.claude)
 run add work --yes
 A="$HOME/.claude-work"
@@ -171,6 +174,31 @@ if run node add down me@down; then fail "unreachable node added"; else ok; fi
 if run node add evil -oProxyCommand=x; then fail "ssh option accepted as a host"; else ok; fi
 if run node add other me@box --account nosuch; then fail "node with an unknown account"; else ok; fi
 "$CA" node agents office > "$T/out" 2>&1; grep -q '^office *abc12345 *working' "$T/out" && ok || fail "node agents lists the node's agents"
+[ "$("$CA" list --json | jq -c '[.default, (.accounts[] | select(.name == "main") | .email), .nodes[0].name, .nodes[0].folder, (.items | length > 10)]')" = '["work","me@personal.test","office","~/work dir",true]' ] && ok || fail "list --json"
+"$CA" node check office | grep -q 'Claude Code 2.1.347' && ok || fail "node check"
+if run ui; then fail "ui without a terminal"; else ok; fi
+python3 - "$CA" > "$T/out" 2>&1 <<'P' && ok || { cat "$T/out"; fail "ui opens in a terminal, shows the agents and quits"; }
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update(TERM="xterm", COLUMNS="100", LINES="30")
+    os.execv(sys.argv[1], [sys.argv[1], "ui"])
+seen, end, asked = b"", time.time() + 30, False
+while time.time() < end:
+    if select.select([fd], [], [], 0.2)[0]:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        seen += data
+    if not asked and b"job" in seen and b"office" in seen:
+        asked = True
+        os.write(fd, b"\x03")
+code = os.waitpid(pid, 0)[1]
+sys.exit(0 if asked and code == 0 and seen.rstrip().endswith(b"\x1b[?1049l") else f"asked={asked} code={code} {seen[-600:]!r}")
+P
 PROMPT="it's \"q\" \$HOME; touch pwned ğ"
 "$CA" node run office --name job --effort low "$PROMPT" > "$T/out" 2>&1; grep -q 'agent abc12345' "$T/out" && ok || fail "node run reports the agent"
 grep -qF "[$PROMPT]" "$NH/ran" && grep -qF -- "[--effort]" "$NH/ran" && grep -q 'DIR=.*/work dir$' "$NH/ran" && [ ! -e "$NH/work dir/pwned" ] && ok || fail "the prompt reaches the node unchanged"

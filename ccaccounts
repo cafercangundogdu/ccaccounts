@@ -493,7 +493,23 @@ cmd_add() {
   say "Next: run ${B}claude-$name${N}, type ${B}/login${N} and sign in with that account (once)."
 }
 
-cmd_list() {
+list_json() { # accounts, groups, items and nodes, for ccaccounts ui
+  command -v jq >/dev/null 2>&1 || die "this needs jq"
+  local n k d l
+  { printf 'default\037%s\n' "$(default_account)"
+    printf 'account\037main\037claude\037main\037%s\037\n' "$(json_email "$MAIN_JSON")"
+    while IFS= read -r n; do [ -z "$n" ] || printf 'account\037%s\037claude-%s\037%s\037%s\037%s\n' "$n" "$n" "$(group_of "$n")" "$(json_email "$(acct_dir "$n")/.claude.json")" "$(shared_of "$n")"; done < <(accounts)
+    while IFS= read -r n; do [ -z "$n" ] || printf 'group\037%s\n' "$n"; done < <(known_groups)
+    while IFS='|' read -r k _ _ d l; do printf 'item\037%s\037%s\037%s\n' "$k" "$d" "$l"; done < <(items)
+    [ ! -f "$NODES_FILE" ] || while IFS='|' read -r n k d l; do [ -z "$n" ] || printf 'node\037%s\037%s\037%s\037%s\n' "$n" "$k" "$d" "$l"; done < "$NODES_FILE"
+  } | jq -Rn '[inputs | split("\u001f")] as $r | def of($t): [$r[] | select(.[0] == $t)];
+    {default: of("default")[0][1], groups: (["main", "none"] + [of("group")[][1]] | unique),
+     accounts: [of("account")[] | {name: .[1], command: .[2], group: .[3], email: .[4], shared: (.[5] | split(" ") | map(select(. != "")))}],
+     items: [of("item")[] | {name: .[1], recommended: (.[2] == "y"), about: .[3]}],
+     nodes: [of("node")[] | {name: .[1], host: .[2], account: .[3], folder: .[4]}]}'
+}
+cmd_list() { # [--json]
+  [ "${1:-}" != --json ] || { list_json; return; }
   local n acct email printed=0
   printf '%s%-12s %-18s %-12s %-32s %s%s\n' "$B" "ACCOUNT" "COMMAND" "GROUP" "SIGNED IN AS" "SHARED" "$N"
   email="$(json_email "$MAIN_JSON")"
@@ -1122,6 +1138,7 @@ cmd_node() {
     logs) node_logs "$@" ;;
     continue) node_continue "$@" ;;
     wait) node_wait "$@" ;;
+    check) node_load "${1:-}"; node_ssh 0 "$N_HOST" check "$N_ACCT" "$N_DIR" ;;
     stop) node_load "${1:-}"; node_id "${2:-}"; node_ssh 0 "$N_HOST" stop "$2" ;;
     attach) node_load "${1:-}"; node_id "${2:-}"; node_ssh 1 "$N_HOST" attach "$2" ;;
     send) node_send "$@" ;;
@@ -1137,6 +1154,16 @@ cmd_node() {
   esac
 }
 
+cmd_ui() { # the screen is ui.py: beside this script in a checkout, in share/ with Homebrew
+  local f d; d="$(dirname "$SELF")"
+  command -v jq >/dev/null 2>&1 || die "ccaccounts ui needs jq"
+  command -v python3 >/dev/null 2>&1 || die "ccaccounts ui needs python3 (the other commands do not)"
+  for f in "$d/ui.py" "$d/../share/ccaccounts/ui.py"; do
+    if [ -f "$f" ]; then CCACCOUNTS_SELF="$SELF" exec python3 "$f"; fi
+  done
+  die "ui.py is missing; reinstall ccaccounts from $REPO_URL"
+}
+
 usage() {
   cat <<EOF
 ccaccounts $VERSION: several Claude Code accounts at once, each with its own sign-in.
@@ -1145,7 +1172,8 @@ Usage:
   ccaccounts setup                       Interactive setup wizard
   ccaccounts add NAME [--group G|main|none] [--share a,b,...|none] [--yes] [--seed|--no-seed]
                                               Add an account -> command claude-NAME (~/.claude-NAME)
-  ccaccounts list                        Accounts, groups, sign-ins, shared items
+  ccaccounts ui                          Everything on one screen: agents, nodes, accounts, usage, health
+  ccaccounts list [--json]               Accounts, groups, sign-ins, shared items
   ccaccounts groups                      Groups and their members
   ccaccounts group NAME GROUP|main|none  Move an account to another group
   ccaccounts share NAME ITEM...          Share an item with the account's group
@@ -1189,7 +1217,8 @@ main() {
   case "$cmd" in
     setup) cmd_setup ;;
     add) cmd_add "$@" ;;
-    list|ls) cmd_list ;;
+    list|ls) cmd_list "$@" ;;
+    ui) cmd_ui ;;
     groups) print_groups ;;
     group|move) cmd_group "$@" ;;
     share) cmd_share "$@" ;;

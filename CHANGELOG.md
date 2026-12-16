@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+- `ccaccounts ui`: everything on one screen in the terminal. Agents here and on every node with their conversations, nodes, accounts and what they share, plan usage, and the health check. The line at the bottom starts an agent, answers one, or runs any command after `/`. Needs `python3`; the other commands do not.
+- `ccaccounts list --json` and `ccaccounts node check NAME`, for scripts.
 - `ccaccounts node`: use other computers over SSH as nodes that run Claude Code agents. `node add`, `list`, `remove`; `node agents` shows the agents on this computer and on every node in one table; `node run` starts a background agent that survives a lost connection, `node ask` waits for the answer; `node logs`, `wait`, `continue`, `attach`, `stop` and `open` work with them. `node send` copies a conversation to a node, to go on with it there. The name `local` is this computer.
-- New `nodes` plugin: a live `/nodes` pane in Claude Code (what every agent is doing, start one, open one in place), a status line count, every node as a subagent type (`nodes:NAME`, answered by the agent there, with no model running on this computer for it), and the nodes' agents when Claude lists agents.
+- New `nodes` plugin: a live `/nodes` pane (or ctrl+x n) in Claude Code (what every agent is doing, start one, open one in place), a status line count, every node as a subagent type (`nodes:NAME`, answered by the agent there, with no model running on this computer for it), and the nodes' agents when Claude lists agents.
 - Fix: accounts that share `plugins` kept separate marketplace lists, because Claude Code replaces the linked file when it writes it. Each start now merges the account's changes into the group's list and links it again (needs `jq`).
 - Fix: `ccaccounts help` ran `claude` by accident and dropped the word from the help text.
 

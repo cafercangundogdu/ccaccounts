@@ -168,7 +168,22 @@ ccaccounts node open office                # interactive Claude Code there
 ccaccounts node send office SESSION-ID     # copy a conversation there, to go on with it
 ```
 
-To see all of this inside Claude Code (a live `/nodes` pane, a status line count, and every node as a subagent type), add the plugin:
+### One screen for everything
+
+```sh
+ccaccounts ui
+```
+
+Agents, nodes, accounts, usage and health, live in the terminal (needs `python3` and `jq`).
+
+- Write a task and press Enter: an agent starts on the computer named above the line. Tab turns the line into a message to the selected agent.
+- `/` lists every command and completes names: `/on office`, `/model opus`, `/effort high`, `/stop`, `/default work`, `/share work skills`, `/node add`, `/doctor --fix`.
+- On an empty line, ↑ ↓ move, ← → change the screen and Enter opens the selected agent in this terminal. ctrl+z brings you back and the agent keeps running.
+- The mouse works too. To select text, hold Option (Shift on Linux), or turn the mouse off with `/mouse`.
+
+### Inside Claude Code
+
+To see the agents inside Claude Code (a live `/nodes` pane, a status line count, and every node as a subagent type), add the plugin:
 
 ```text
 /plugin install nodes --marketplace cafercangundogdu/ccaccounts

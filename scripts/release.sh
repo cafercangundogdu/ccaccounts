@@ -44,6 +44,8 @@ tap="$(mktemp -d)/tap"
 git clone -q "git@github.com:$TAP_REPO.git" "$tap"
 f="$tap/Formula/ccaccounts.rb"; [ -f "$f" ] || die "$f not found"
 sed -i.bak -E "s/(tag: +)\"v[^\"]*\"/\1\"v$V\"/; s/(revision: +)\"[0-9a-f]*\"/\1\"$rev\"/" "$f" && rm -f "$f.bak"
+grep -q 'ui\.py' "$f" || { sed -i.bak -E 's/^( *)pkgshare\.install "plugin\/skills"$/&\n\1pkgshare.install "ui.py"/' "$f"; rm -f "$f.bak"; }
+grep -q 'pkgshare.install "ui.py"' "$f" || die "add pkgshare.install \"ui.py\" to $f"
 git -C "$tap" commit -qam "ccaccounts $V"
 git -C "$tap" push -q
 echo "Released v$V: https://github.com/$REPO/releases/tag/v$V"
