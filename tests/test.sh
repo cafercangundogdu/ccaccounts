@@ -163,7 +163,9 @@ case "$1 $2" in
   "agents --json") echo '[{"id":"abc12345","sessionId":"abc12345-x","kind":"background","state":"working","name":"job","cwd":"/w","startedAt":1}]' ;;
   "--bg "*) printf 'DIR=%s\n' "$(pwd)" > "$HOME/ran"; for a in "$@"; do printf '[%s]\n' "$a" >> "$HOME/ran"; done; echo "backgrounded · abc12345 · job" ;;
   "-p "*) for a in "$@"; do last="$a"; done; echo "ANSWER $last" ;;
-  "stop "*) echo "stopped $2" ;;
+  "stop "*) echo "stopped $2"; echo "$2" >> "$HOME/stopped" ;;
+  "attach "*) [ ! -e "$HOME/menu" ] || { stty -echo; cat > "$HOME/typed"; exit; }
+    IFS= read -r l; printf '%s\n' "$l" | tr -d '\033' | sed 's/\[20[01]~//g' | jq -Rc '{type: "queue-operation", operation: "enqueue", content: .}' >> "$HOME/.claude/projects/p/$2-x.jsonl"; cat > /dev/null ;;
 esac
 S
 chmod +x "$T/fakebin/ssh" "$NH/.local/bin/claude"; export NODE_HOME="$NH"
@@ -206,7 +208,14 @@ grep -qF "[$PROMPT]" "$NH/ran" && grep -qF -- "[--effort]" "$NH/ran" && grep -q 
 [ "$("$CA" node logs office abc12345)" = "> hello"$'\n'"all done" ] && ok || fail "node logs shows the conversation"
 [ "$("$CA" node logs office abc12345 --answer)" = "all done" ] && ok || fail "node logs --answer prints the last answer"
 printf '%s\n' "{\"cwd\":\"$NH/work dir\"}" >> "$NH/.claude/projects/p/abc12345-x.jsonl"
+# It is working: the message goes into its screen, and nothing is stopped.
+"$CA" node continue office abc12345 "$PROMPT" > "$T/out" 2>&1; grep -q 'abc12345 is working' "$T/out" && [ ! -e "$NH/stopped" ] && tail -1 "$NH/.claude/projects/p/abc12345-x.jsonl" | jq -e --arg p "$PROMPT" '.content == $p' >/dev/null && ok || { cat "$T/out"; fail "a message to a working agent does not stop it"; }
+touch "$NH/menu"; if "$CA" node continue office abc12345 "hello there" > "$T/out" 2>&1; then fail "a message that was not taken"; else grep -q 'Nothing was sent' "$T/out" && [ ! -e "$NH/stopped" ] && [ ! -s "$NH/typed" ] && ok || fail "a question on the screen is not answered by a message"; fi; rm "$NH/menu"
+sed 's/"working"/"idle"/' "$NH/.local/bin/claude" > "$T/c"; cp "$NH/.local/bin/claude" "$T/working"; cat "$T/c" > "$NH/.local/bin/claude"
 "$CA" node continue office abc12345 "$PROMPT" > "$T/out" 2>&1; grep -q 'agent abc12345' "$T/out" && grep -qF "[$PROMPT]" "$NH/ran" && grep -qF '[abc12345-x]' "$NH/ran" && grep -q 'DIR=.*/work dir$' "$NH/ran" && ok || fail "node continue goes on in the same session and folder"
+cat "$T/working" > "$NH/.local/bin/claude"
+F="$NH/.claude/projects/p/eeee1111-x.jsonl"; printf '%s\n' '{"type":"user","message":{"content":"old"}}' '{"type":"assistant","message":{"content":[{"type":"text","text":"old answer"}]}}' '{"type":"user","message":{"content":"task"}}' '{"type":"assistant","message":{"content":[{"type":"text","text":"the report"}]}}' '{"type":"queue-operation","operation":"dequeue"}' '{"type":"user","message":{"content":"a notification"}}' '{"type":"assistant","message":{"content":[{"type":"text","text":"nothing new"}]}}' > "$F"
+[ "$("$CA" node logs office eeee1111 --answer)" = "the report"$'\n\n'"nothing new" ] && ok || fail "a late notification does not hide the report"; rm "$F"
 sed 's/"working"/"done"/' "$NH/.local/bin/claude" > "$T/c" && cat "$T/c" > "$NH/.local/bin/claude"
 [ "$("$CA" node wait office abc12345)" = "state: done"$'\n'"> hello"$'\n'"all done" ] && ok || fail "node wait"
 [ "$("$CA" node stop office abc12345)" = "stopped abc12345" ] && ok || fail "node stop"

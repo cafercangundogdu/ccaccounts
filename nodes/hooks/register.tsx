@@ -10,6 +10,7 @@ const snapshot = atom({ plugin: 'nodes', key: 'snapshot' } as const, EMPTY, { sh
 const view = atom({ plugin: 'nodes', key: 'view' } as const, LIST, { shape: 'view-1' })
 const model = atom({ plugin: 'nodes', key: 'model' } as const, 'default')
 const effort = atom({ plugin: 'nodes', key: 'effort' } as const, 'default')
+// Written with `lasts`, so that after a restart a message still finds the agent it is for.
 const jobs = atom({ plugin: 'nodes', key: 'jobs' } as const, {} as Record<string, Job>, { shape: 'jobs-1' })
 const note = atom({ plugin: 'nodes', key: 'note' } as const, '')
 
@@ -163,7 +164,7 @@ const describe = (snap: Snapshot) =>
       .filter(row => row.node !== 'local')
       .map(row => `- ${row.node} ${row.id ?? '(interactive)'} ${look(row.state).word} ${JSON.stringify(row.name)} in ${row.cwd}`),
     snap.error && `Problem: ${snap.error}`,
-    'SendMessage does not reach them. Use: ccaccounts node logs|wait|stop NODE ID, ccaccounts node run NODE PROMPT. To hand one a task as a subagent: the Agent tool, type nodes:NODE.',
+    'SendMessage reaches each one that has an ID: give the ID as `to`. A working one reads the message at its next step. To give a new task, use the Agent tool with type nodes:NODE: then you are told when it ends. One started in another way (ccaccounts node run) tells you nothing when it ends: run `ccaccounts node wait NODE ID` in the background. Also: ccaccounts node logs|stop NODE ID.',
   ]
     .filter(Boolean)
     .join('\n')
@@ -172,13 +173,16 @@ const describe = (snap: Snapshot) =>
 // This prompt is read only if that fails.
 const PROMPT = 'You stand in for an agent on another computer that could not be reached. Do not do the task. Reply only: "The nodes plugin could not reach the other computer."'
 const about = (node: string) =>
-  `Runs a task on the user's other computer "${node}", as a full Claude Code agent there with that computer's files, tools and processor. Use when the user wants work done on ${node}; start several at once for parallel work. It sees nothing of this conversation and none of this computer's files: uncommitted changes here are not there. The model parameter applies. The prompt may start with lines "dir: FOLDER" (default: the same project folder there, if it exists) and "effort: low|medium|high|xhigh|max"; write them only if the user asked for them or the task needs them. To go on with it, send it a message.`
+  `Runs a task on the user's other computer "${node}", as a full Claude Code agent there with that computer's files, tools and processor. Use when the user wants work done on ${node}; start several at once for parallel work. It sees nothing of this conversation and none of this computer's files: uncommitted changes here are not there. The model parameter applies. The prompt may start with lines "dir: FOLDER" (default: the same project folder there, if it exists) and "effort: low|medium|high|xhigh|max"; write them only if the user asked for them or the task needs them. To go on with it or to steer it while it works, send it a message.`
 
 type Wanted = { node: string; prompt: string; model?: string; name: string }
 const wanted: Wanted[] = []
 const texts = new Map<string, string>()
 // Subagents stopped here; one may still be starting its agent there.
 const stopped = new Set<string>()
+// Messages on their way to a subagent's working agent: its turn here must not end before they are in.
+const steering = new Map<string, number>()
+const steered = new Set<string>()
 const known = new Map<string, string>()
 
 const nodeOf = async ($: EngineInterface, agentId: string) => {
@@ -245,8 +249,42 @@ const hand = async ($: EngineInterface, agentId: string, node: string, prompt: s
     await ssh($, ['stop', node, id])
     return { problem: 'stopped' }
   }
-  await update($, jobs, all => ({ ...all, [agentId]: { node, id, isRunning: true } }))
+  await update($, jobs, all => ({ ...all, [agentId]: { node, id, isRunning: true } }), { lasts: 'transcript' })
   return { id }
+}
+
+// Takes a message for an agent on a node there; undefined if it is for someone else.
+const steer = async ($: EngineInterface, to: string, message: string): Promise<{ text: string; isSent: boolean } | undefined> => {
+  const name = to.replace(/ \[[^\]]*\]$/, '').trim()
+  const own = (await $.agent.list()).find(one => one.id === name || one.name === name)
+  if (own) {
+    const job = (await read($, jobs))[own.id]
+    // One that rests is woken by the message as any subagent is.
+    if (!own.type.startsWith('nodes:') || !job?.isRunning || own.status !== 'running') return undefined
+    steering.set(own.id, (steering.get(own.id) ?? 0) + 1)
+    try {
+      const ran = await ssh($, ['continue', job.node, job.id, '--', message])
+      return ran.ok
+        ? { isSent: true, text: `Delivered to the agent on ${job.node}, which reads it at its next step. You are told when it ends.` }
+        : { isSent: false, text: `Not delivered: ${line(ran.err)}` }
+    } finally {
+      steered.add(own.id)
+      steering.set(own.id, (steering.get(own.id) ?? 1) - 1)
+    }
+  }
+  if (!/^[0-9a-f]{8}$/.test(name)) return undefined
+  const find = async () => (await read($, snapshot)).rows.find(row => row.node !== 'local' && row.id === name)
+  let row = await find()
+  // Twice: the first may be a read that began before this agent did.
+  for (let tries = 0; !row && tries < 2; tries += 1) {
+    await refresh($)
+    row = await find()
+  }
+  if (!row) return undefined
+  const ran = await ssh($, ['continue', row.node, name, '--', message])
+  return ran.ok
+    ? { isSent: true, text: `Delivered to agent ${name} on ${row.node}. Its answer does not come by itself: run \`ccaccounts node wait ${row.node} ${name}\` in the background.` }
+    : { isSent: false, text: `Not delivered: ${line(ran.err)}` }
 }
 
 // What is typed in the new-agent form; kept here so a keystroke draws nothing again.
@@ -345,7 +383,10 @@ export const register: Register = on => {
         await refresh($)
         row = (await read($, snapshot)).rows.find(one => one.node === node && one.id === id)
         missed = row ? 0 : missed + 1
-        if (row ? look(row.state).rank !== 1 : missed > 20) break
+        if (steering.get(agentId)) missed = 0
+        // A message that came in as it ended starts it again: look once more.
+        else if (steered.delete(agentId)) missed = 0
+        else if (row ? look(row.state).rank !== 1 : missed > 20) break
         const now = row ? doing(row) : ''
         if (now && now !== shown) {
           shown = now
@@ -357,7 +398,7 @@ export const register: Register = on => {
       const said = await ssh($, ['logs', node, id, '--answer'])
       const state = row ? look(row.state).word : `out of reach; it may still be running. Read it later: ccaccounts node logs ${node} ${id}`
       answer = `${said.out || (said.ok ? '(no answer)' : why(said))}\n\n[${node} agent ${id}: ${state}${row ? `, in ${row.cwd}` : ''}]`
-      await update($, jobs, all => ({ ...all, [agentId]: { node, id, isRunning: false } }))
+      await update($, jobs, all => ({ ...all, [agentId]: { node, id, isRunning: false } }), { lasts: 'transcript' })
     }
     yield { kind: 'text', index: 1, text: answer }
     yield { kind: 'stop', stopReason: 'end_turn', usage: null }
@@ -386,6 +427,13 @@ export const register: Register = on => {
       return {}
     })
   }
+
+  // Once the call is allowed. A question without a message (notify_when_idle alone) is not for us.
+  on('tool.run', { tool: 'SendMessage' }, async ($, e, next) => {
+    const { to, message } = e as unknown as { to?: unknown; message?: unknown }
+    const took = typeof to === 'string' && typeof message === 'string' && message.trim() ? await steer($, to, message) : undefined
+    return took ? { result: { success: took.isSent, message: took.text } } : next(e)
+  })
 
   on('tool.call', { tool: 'ListAgents' }, async ($, e, next) => {
     const ran = await next(e)

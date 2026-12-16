@@ -104,3 +104,28 @@ test('a nodes:NAME subagent is answered by the agent on the node', async ($, on)
   await step('t2', 'The main one')
   expect(ran.some(argv => argv[2] === 'continue' && argv[4] === 'abc12345' && argv[6] === 'The main one')).toBe(true)
 })
+
+test('SendMessage reaches agents on a node by their ID, and nobody else', async ($, on) => {
+  const ran: string[][] = []
+  on('process.run', (_, e) => {
+    const argv = [...e.argv]
+    ran.push(argv)
+    const isBad = argv.includes('refuse this')
+    const stdout = argv[2] === 'agents' ? JSON.stringify(ROWS) : ''
+    return { value: { exitCode: isBad ? 1 : 0, stdout, stderr: isBad ? 'it is gone' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('clock.now', () => ({ value: 5 }))
+  on('ui.status', () => ({ value: undefined }))
+  on('agent.list', () => ({ value: [] }))
+  on('tool.run', () => ({ result: { success: false, message: 'from the engine' } }) as never)
+  const send = async (to: string, message: string) => JSON.stringify(await $.tool.call({ tool: 'SendMessage', to, message } as never))
+  const sent = () => ran.filter(argv => argv[2] === 'continue').length
+
+  expect(await send('abc12345', 'The main one')).toContain('Delivered to agent abc12345 on office')
+  expect(ran.some(argv => argv.join(' ') === 'ccaccounts node continue office abc12345 -- The main one')).toBe(true)
+  expect(await send('abc12345', 'refuse this')).toContain('Not delivered')
+  expect(sent()).toBe(2)
+  expect(await send('someone', 'hello')).toContain('from the engine')
+  expect(await send('abcdef99', 'hello')).toContain('from the engine')
+  expect(sent()).toBe(2)
+})

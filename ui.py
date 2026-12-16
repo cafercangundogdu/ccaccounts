@@ -518,8 +518,6 @@ class App:
             return self.say("No agent is selected.")
         if not row["id"]:
             return self.say("Another terminal has that session open. Enter on an empty line opens a copy of it.")
-        if row["state"] == "working":
-            return self.say("It is still working. Enter on an empty line opens it, and you can write there.")
         self.clear()
         self.mode = "new"
 

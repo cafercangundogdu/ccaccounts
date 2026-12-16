@@ -100,14 +100,16 @@ class Screen(unittest.TestCase):
         self.press("enter")
         self.assertEqual((self.app.line, self.app.note), ("again", "it broke"))
 
-    def test_message_goes_to_a_waiting_agent_only(self):
-        self.choose("busy one")
+    def test_message_goes_to_background_agents_only(self):
+        self.choose("here")
         self.press("tab", ("text", "main"), "enter")
         self.assertFalse(any(r[:2] == ["node", "continue"] for r in self.ran))
         self.assertEqual(self.app.line, "main")
-        self.choose("question")
-        self.press("enter")
-        self.assertTrue(self.did("node", "continue", "office", "abc1", "--", "main"))
+        for name, agent in (("question", "abc1"), ("busy one", "abc2")):
+            self.choose(name)
+            self.app.mode, self.app.line = "reply", "main"
+            self.press("enter")
+            self.assertTrue(self.did("node", "continue", "office", agent, "--", "main"))
 
     def test_stop_asks_first(self):
         self.choose("busy one")

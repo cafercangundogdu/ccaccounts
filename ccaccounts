@@ -970,6 +970,69 @@ case "$do" in
     [ "${#p}" -lt 200 ] || fail "folder path too long"; [ ! -e "$t/$3.jsonl" ] || fail "that session is on this computer already"
     mkdir -p "$t" && cat > "$t/$3.jsonl" && [ -s "$t/$3.jsonl" ] || fail "could not write the session" ;;
   continue) a="$(owner "$1")" || exit 1; f="$(transcript "$1")" || fail "no transcript for $1"
+    # It is working: stopping it would cut off its work. Type the message into its own screen; Claude Code reads it at the next step.
+    if cl "$a" agents --json --all 2>/dev/null </dev/null | tr -d " \n" | tr "{" "\n" | grep "\"id\":\"$1\"" | grep -qE "\"state\":\"working\"|\"status\":\"busy\""; then
+      command -v python3 >/dev/null 2>&1 || fail "agent $1 is still working, and a message to a working agent needs python3 on that computer. Nothing was sent: wait until it is done."
+      if [ "$a" = main ]; then c=claude; else c="claude-$a"; fi
+      python3 - "$c" "$1" "$f" "$2" <<"PY" || exit 1
+import fcntl, json, os, pty, re, select, struct, sys, termios, time
+command, agent, transcript, text = sys.argv[1:5]
+squash = lambda s: re.sub(r"\s+", "", s)
+if text.lstrip()[:1] in tuple("/!#@&"):
+    text = "Message: " + text.lstrip()
+text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text.replace("\r\n", "\n"))
+start = os.path.getsize(transcript)
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+    os.environ["TERM"] = "xterm-256color"
+    os.execvp(command, [command, "attach", agent])
+seen = ""
+def read(quiet, limit):
+    global seen
+    end, last = time.time() + limit, None
+    while time.time() < end and (last is None or time.time() - last < quiet):
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                return
+            seen += re.sub(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|.)", "", data.decode("utf-8", "replace"))
+            last = time.time()
+def put(data):
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+    except OSError:
+        pass
+def leave(problem):
+    put(b"\x1a")
+    read(0.5, 3)
+    os.close(fd)
+    sys.exit(problem)
+read(1, 8)
+seen = ""
+put(("\x1b[200~" + text + "\x1b[201~").encode())
+# Enter only once the text stands in the input: under a question or a menu it would answer that instead.
+for _ in range(20):
+    read(0.2, 0.5)
+    if squash(text)[:20] in squash(seen) or "[Pastedtext" in squash(seen):
+        break
+else:
+    leave("agent " + agent + " does not take a message now. Nothing was sent.")
+put(b"\r")
+want = squash(json.dumps(text, ensure_ascii=False)[1:-1])[:60]
+for _ in range(40):
+    read(0.2, 0.5)
+    with open(transcript, "rb") as f:
+        f.seek(start)
+        if want in squash(f.read().decode("utf-8", "replace")):
+            print("queued")
+            leave(0)
+leave("the message to agent " + agent + " was typed, but it does not show in its conversation yet. Look before sending it again.")
+PY
+      exit 0
+    fi
     d="$(grep -o "\"cwd\":\"[^\"]*\"" "$f" | head -1 | cut -d"\"" -f4)"; go "$d"; s="${f##*/}"
     cl "$a" stop "$1" >/dev/null 2>&1 </dev/null; cl "$a" --bg --resume "${s%.jsonl}" -- "$2" </dev/null ;;
   attach|stop) a="$(owner "$1")" || exit 1; cl "$a" "$do" "$1" ;;
@@ -987,6 +1050,15 @@ NODE_INFO='[inputs | fromjson? | select(.isSidechain != true)] as $r
       tool: (if $t.type == "tool_use" then $t.name + " " + (($t.input.description // $t.input.file_path // $t.input.command // $t.input.pattern // "") | tostring | .[0:120]) else null end),
       text: ([$c[] | select(.type == "text") | .text] | last // "" | .[0:200]),
       prompt: ([$r[] | select(.type == "last-prompt") | .lastPrompt // empty] | last // "" | .[0:200]) }}}'
+
+# The answer to the last task. What a waiting message or a notification led to comes after the report it followed,
+# so that a late "nothing new" never stands in for the report.
+NODE_ANSWER='reduce (inputs | fromjson? | select(.isSidechain != true)) as $e ({l: [], c: null, q: false};
+  if $e.type == "queue-operation" then (if $e.operation == "dequeue" then .q = true else . end)
+  elif $e.type == "user" and ($e.isMeta | not) and ($e.message.content | type == "string" or any(.[]?; .type == "text"))
+  then (if .q then .l += [.c // empty] else .l = [] end) | .c = null | .q = false
+  elif $e.type == "assistant" then ([$e.message.content[]? | select(.type == "text") | .text] | join("\n")) as $t | if $t != "" then .c = $t else . end
+  else . end) | .l + [.c // empty] | join("\n\n")'
 
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }   # quote one word for the node's shell
 node_line()  { [ -f "$NODES_FILE" ] && awk -F'|' -v n="$1" '$1==n' "$NODES_FILE" | head -1 || true; }
@@ -1084,21 +1156,22 @@ node_start() { # run|ask NAME [options] PROMPT
     die "the agent did not start on $n"
   fi
 }
-node_continue() { # NAME ID PROMPT: the next task for an agent that is done, in the same conversation
+node_continue() { # NAME ID PROMPT: a message to an agent, in the same conversation. A working one reads it at its next step
   [ $# -ge 3 ] || die "usage: ccaccounts node continue NAME ID PROMPT"
   local n="$1" id="$2" out new; shift 2; [ "$1" != -- ] || shift
   node_load "$n"; node_id "$id"; [ -n "$*" ] || die "give the agent something to do"
-  out="$(node_ssh 0 "$N_HOST" continue "$id" "$*" 2>&1)" || { printf '%s\n' "$out" >&2; die "the agent did not go on"; }
+  out="$(node_ssh 0 "$N_HOST" continue "$id" "$*" 2>&1)" || { printf '%s\n' "$out" >&2; die "the message did not reach the agent"; }
+  if [ "$out" = queued ]; then say "${G}Sent${N} to $n: agent ${B}$id${N} is working and reads it at its next step"; return; fi
   new="$(printf '%s\n' "$out" | sed $'s/\033\\[[0-9;]*m//g' | sed -n 's/^backgrounded · \([A-Za-z0-9]*\).*/\1/p' | head -1)"
   say "${G}Continued${N} on $n: agent ${B}${new:-$id}${N}"
 }
-node_logs() { # NAME ID [--recent|--answer]: the conversation so far (or its end, or the last answer), as text
+node_logs() { # NAME ID [--recent|--answer]: the conversation so far (or its end, or the answer to the last task), as text
   command -v jq >/dev/null 2>&1 || die "this needs jq"
   if [ "${3:-}" = --answer ]; then
-    node_load "${1:-}"; node_id "${2:-}"; node_ssh 0 "$N_HOST" logs "$2" | jq -rRn '[inputs | fromjson? | select(.type == "assistant" and .isSidechain != true)
-      | [.message.content[]? | select(.type == "text") | .text] | join("\n") | select(. != "")] | last // ""'; return; fi
+    node_load "${1:-}"; node_id "${2:-}"; node_ssh 0 "$N_HOST" logs "$2" | jq -rRn "$NODE_ANSWER"; return; fi
   node_load "${1:-}"; node_id "${2:-}"; local out; out="$(node_ssh 0 "$N_HOST" logs "$2" "$([ "${3:-}" != --recent ] || echo 300000)")" || exit 1
-  printf '%s\n' "$out" | jq -rR 'fromjson? | select((.type == "user" or .type == "assistant") and (.isMeta | not)) | .type as $t | .message.content
+  printf '%s\n' "$out" | jq -rR 'fromjson? | if .type == "attachment" and .attachment.type == "queued_command" and .attachment.commandMode == "prompt" and (.attachment.prompt | type) == "string" then {type: "user", message: {content: .attachment.prompt}} else . end
+    | select((.type == "user" or .type == "assistant") and (.isMeta | not)) | .type as $t | .message.content
     | if type == "string" then (if $t == "user" then "> " else "" end) + . else .[] |
         if .type == "text" then (if $t == "user" then "> " else "" end) + .text
         elif .type == "tool_use" then "  [" + .name + "] " + ((.input.command // .input.file_path // .input.description // "") | tostring | .[0:150]) else empty end end
@@ -1150,7 +1223,7 @@ cmd_node() {
         --copy) more=(${more[@]+"${more[@]}"} --fork-session); shift ;;
         *) die "unknown option: $1" ;; esac; done
       node_ssh 1 "$N_HOST" open "$N_ACCT" "$N_DIR" ${more[@]+"${more[@]}"} ;;
-    *) die "unknown: node $sub (add, list, remove, agents, run, ask, logs, wait, attach, stop, open, send)" ;;
+    *) die "unknown: node $sub (add, list, remove, check, agents, run, ask, continue, logs, wait, attach, stop, open, send)" ;;
   esac
 }
 
@@ -1194,8 +1267,9 @@ Usage:
                                          Start a background agent there (it survives a lost connection)
   ccaccounts node ask NAME PROMPT        Run one there, wait, and print the answer
   ccaccounts node logs|wait|attach|stop NAME ID
-  ccaccounts node continue NAME ID PROMPT   The next task for it, in the same conversation
                                          Read, wait for, open or stop an agent there
+  ccaccounts node continue NAME ID TEXT  A message or the next task for it. If it is working, it goes on and
+                                         reads the message at its next step
   ccaccounts node open NAME [--dir D] [--resume SESSION [--copy]]
                                          Interactive Claude Code there (--copy: leave the original alone)
   ccaccounts node send NAME SESSION [--dir D]
