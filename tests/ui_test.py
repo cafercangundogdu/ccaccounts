@@ -23,6 +23,10 @@ SETUP = {
 }
 DOCTOR = "General\n  ok      Claude Code 2.1.347\n\nwork  (/h/.claude-work, group main)\n  ok      command: claude-work\n  PROBLEM settings should be shared but it is a real file\n           Keep it separate: ccaccounts unshare work settings\n\n1 problem(s) found.\n"
 USAGE = "work claude-work  w@b.c\n  Current session: 3% used · resets today\n  Current week (all models): 100% used · resets Saturday\n"
+TALK = "\n".join(json.dumps(e) for e in [
+    {"who": "user", "text": "hi"}, {"who": "tool", "name": "Read", "text": "/a"}, {"who": "tool", "name": "Bash", "text": "cd /x && make\nall"},
+    {"who": "user", "text": "<task-notification>\n<task-id>1</task-id>\n<summary>Agent &quot;x&quot; finished</summary>\n<result>**secret**</result>\n</task-notification>"},
+    {"who": "assistant", "text": "## Result\n**all done** with `make`\n\n| Where | What |\n|---|---|\n| home | a \x1b[2Jlong cell |\n\n- one\n- two"}])
 
 
 class Screen(unittest.TestCase):
@@ -37,7 +41,7 @@ class Screen(unittest.TestCase):
         if args[:2] in self.fail:
             return False, "", "it broke"
         out = json.dumps(AGENTS) if args[:2] == ("node", "agents") else json.dumps(SETUP) if args[0] == "list" else DOCTOR if args[0] == "doctor" else USAGE if args[0] == "usage" else \
-            "> hi\nall done" if args[:2] == ("node", "logs") else "Started on office: agent abc2 (account work)" if args[:2] == ("node", "run") else "ok"
+            TALK if args[:2] == ("node", "logs") else "Started on office: agent abc2 (account work)" if args[:2] == ("node", "run") else "ok"
         return args[0] != "doctor", out, "" if out[0] in "[{" else out.splitlines()[-1]
 
     def settle(self):
@@ -85,9 +89,36 @@ class Screen(unittest.TestCase):
     def test_shows_agents_and_their_conversation(self):
         self.choose("question")
         seen = self.see()
-        for text in ("1 waiting for you", "waiting for you: Which branch?", "all done", "question ğ", "office"):
+        for text in ("1 waiting for you", "◐ question ğ", "   Which branch?", "all done", "question ğ", "office"):
             self.assertIn(text, seen)
         self.assertNotIn("\x1b", seen)
+
+    def test_a_conversation_reads_as_text(self):
+        seen = self.see(160, 40)
+        for text in ("› hi", "· 2 steps, last Bash: make all", '↳ Agent "x" finished', "all done with make", "Where  What", "home   a long cell", "• two"):
+            self.assertIn(text, seen)
+        for text in ("**", "`", "|", "<", "secret", "##"):
+            self.assertNotIn(text, seen)
+
+    def test_markdown_fits_and_loses_no_words(self):
+        text = "**bold words** and `some code` in a long line with ğ界界 wide letters\n1. a numbered item that goes on\n```\nx = **kept**\n```\n| a | b |\n|---|---|\n| many words in here | and as many more here |"
+        for room in (16, 20, 33, 110):
+            lines = ui.markdown(text, room)
+            self.assertTrue(all(sum(ui.width(t) for _, t in line) <= room for line in lines))
+            words = " ".join("".join(t for _, t in line) for line in lines).split()
+            for word in ("bold", "code", "letters", "numbered", "**kept**", "many"):
+                self.assertIn(word, words)
+
+    def test_old_finished_agents_take_one_line(self):
+        self.app.agents += [{**self.app.agents[-1], "key": f"office/{i}", "name": f"older {i}"} for i in range(5)]
+        self.assertIn("3 more finished", self.see())
+        self.assertNotIn("older 4", self.see())
+        spot = next(s for s in self.app.spots if s[4] == ("finished",))
+        self.press(("click", (5, spot[0])))
+        self.app.agents += [{**self.app.agents[-1], "key": f"office/{i}", "name": f"older {i}"} for i in range(5)]
+        self.assertIn("older 4", self.see())
+        self.app.finished, self.app.find = False, "older 4"
+        self.assertIn("older 4", self.see())
 
     def test_starts_an_agent_and_keeps_the_text_if_that_fails(self):
         self.press(("text", "/model opus"), "enter", ("text", "/effort high"), "enter")
@@ -110,6 +141,23 @@ class Screen(unittest.TestCase):
             self.app.mode, self.app.line = "reply", "main"
             self.press("enter")
             self.assertTrue(self.did("node", "continue", "office", agent, "--", "main"))
+
+    def test_subagents_stand_under_their_session(self):
+        sub = {"node": "office", "parent": "s-abc3", "name": "helper", "state": "working", "kind": "subagent", "account": "shared", "cwd": "/w", "sessionId": "agent-a1", "info": {"tool": "Bash look around"}}
+        AGENTS.append(sub)
+        self.addCleanup(AGENTS.remove, sub)
+        self.app.next["agents"] = 0
+        self.settle()
+        names = [r["name"] for r in self.app.rows()]
+        self.assertEqual(names.index("helper"), names.index("old one") + 1)
+        self.assertIn("    ● helper", self.see())
+        self.choose("helper")
+        self.assertTrue(self.did("node", "logs", "office", "agent-a1", "--json"))
+        self.press("enter")
+        self.assertEqual(self.taken, [])
+        self.app.mode, self.app.line = "reply", "hello"
+        self.press("enter")
+        self.assertFalse(any(r[:2] == ["node", "continue"] for r in self.ran))
 
     def test_stop_asks_first(self):
         self.choose("busy one")
@@ -189,6 +237,15 @@ class Screen(unittest.TestCase):
         self.assertEqual(x, 8)
         click = next(s for s in self.app.spots if s[4] == ("mode", "reply"))
         self.assertIn("message to", "".join(t for _, t in lines[click[0]]))
+
+    def test_every_style_has_a_colour(self):
+        for tab in range(5):
+            self.app.go(tab)
+            self.settle()
+            for light in (None, True, False):
+                for exact in (True, False):
+                    for line in self.app.render(120, 34)[0]:
+                        self.assertIn("".join(t for _, t in line), ui.re.sub(r"\x1b\[[0-9;]*m", "", ui.paint(line, light, exact)))
 
     def test_keys(self):
         keys, rest = ui.parse("a\x1b[A\x1bOB\x1b[<0;5;6M\x1b[<64;1;1M\x1b]11;rgb:ffff/ffff/ffff\x07\r\x1b[", False)

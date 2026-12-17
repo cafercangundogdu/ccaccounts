@@ -4,6 +4,10 @@
 
 - `ccaccounts ui`: everything on one screen in the terminal. Agents here and on every node with their conversations, nodes, accounts and what they share, plan usage, and the health check. The line at the bottom starts an agent, answers one, or runs any command after `/`. Needs `python3`; the other commands do not.
 - `ccaccounts node continue` also reaches an agent that is working: it reads the message at its next step and loses no work (needs `python3` on that computer). With the `nodes` plugin, SendMessage reaches every background agent on a node, by its ID.
+- Waiting for agents on a node outlasts a lost connection: `node wait` keeps trying for about an hour, and the `nodes` plugin no longer reports agents as ended while they work (it happened after about two minutes with several at once).
+- `ccaccounts ui` shows the subagents at work inside a session under it, with their conversations (`node agents --subagents` for scripts).
+- `node agents` also shows a running session that Claude Code leaves out of its own list because the file it keeps about it is damaged.
+- A node where Claude Code does not start says so, instead of showing no agents.
 - The answer taken from an agent on a node is its whole report, also when a late notification made it say something after it.
 - `ccaccounts list --json` and `ccaccounts node check NAME`, for scripts.
 - `ccaccounts node`: use other computers over SSH as nodes that run Claude Code agents. `node add`, `list`, `remove`; `node agents` shows the agents on this computer and on every node in one table; `node run` starts a background agent that survives a lost connection, `node ask` waits for the answer; `node logs`, `wait`, `continue`, `attach`, `stop` and `open` work with them. `node send` copies a conversation to a node, to go on with it there. The name `local` is this computer.

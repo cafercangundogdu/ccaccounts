@@ -950,19 +950,39 @@ cfg() { if [ "$1" = main ]; then echo "$HOME/.claude"; else echo "$HOME/.claude-
 need() { has "$1" || fail "no account \"$1\" on this computer (accounts: $(accts | tr "\n" " "))"; }
 go() { case "$1" in "~") d="$HOME" ;; "~/"*) d="$HOME/${1#??}" ;; *) d="$1" ;; esac; cd "$d" 2>/dev/null || fail "no folder $1 on this computer"; }
 owner() { for a in $(accts); do has "$a" || continue; cl "$a" agents --json --all 2>/dev/null </dev/null | tr -d " " | grep -q "\"id\":\"$1\"" && { echo "$a"; return; }; done; fail "no background agent $1 on this computer"; }
-transcript() { for a in $(accts); do for f in "$(cfg "$a")"/projects/*/"$1"*.jsonl; do [ -f "$f" ] && { echo "$f"; return; }; done; done; return 1; }
+starts() { cl "$1" --version >/dev/null 2>&1 </dev/null || fail "Claude Code does not start there ($(cl "$1" --version 2>&1 </dev/null | grep . | head -1)). Install it again on that computer."; }
+transcript() { for a in $(accts); do for f in "$(cfg "$a")"/projects/*/"$1"*.jsonl; do [ -f "$f" ] && { echo "$f"; return; }; done; done
+  case "$1" in agent-*) for a in $(accts); do f="$(find "$(cfg "$a")"/projects/*/*/subagents -name "$1.jsonl" 2>/dev/null | head -1)"; [ -n "$f" ] && { echo "$f"; return; }; done ;; esac; return 1; }
+# Claude Code leaves a running session out of its list when the file it keeps about it is damaged. The start of that file is still good.
+unlisted() { for f in "$(cfg "$1")"/sessions/*.json; do p="${f##*/}"; p="${p%.json}"; [ -f "$f" ] || continue
+    case "$p" in *[!0-9]*) continue ;; esac; printf "%s" "$2" | tr -d " " | grep -q "\"pid\":$p[,}]" && continue
+    jq empty "$f" 2>/dev/null && continue; ps -o command= -p "$p" 2>/dev/null | grep -q claude || continue
+    i="$(jq -r .sessionId "$f" 2>/dev/null | head -1)"; t="$(transcript "$i")" || continue
+    st=idle; [ -z "$(find "$t" -mmin -2 2>/dev/null)" ] || st=busy
+    jq -c --arg st "$st" "{pid, cwd, kind, startedAt, sessionId, name, status: \$st}" "$f" 2>/dev/null | head -1; done; }
+# The subagents at work inside a running session: ID, jq program for the row, jq program for what it is doing.
+subagents() { for a in $(accts); do d="$(ls -d "$(cfg "$a")"/projects/*/"$1"/subagents 2>/dev/null | head -1)"; [ -n "$d" ] && break; done; [ -n "$d" ] || return 0
+  find "$d" -name "agent-*.jsonl" -mmin -60 2>/dev/null | while IFS= read -r f; do m="${f%.jsonl}.meta.json"; [ -f "$m" ] || continue; n="${f##*/}"; n="${n%.jsonl}"
+    end="$(tail -c 4000000 "${d%/subagents}.jsonl" | grep -F "<task-id>${n#agent-}<" | jq -Rr "fromjson? | select(.type == \"queue-operation\") | .timestamp // empty" | tail -1)"
+    row="$(tail -c 300000 "$f" | jq -cRn --arg id "$n" --arg parent "$1" --arg end "$end" --slurpfile meta "$m" "$2" 2>/dev/null)"; [ -n "$row" ] || continue
+    printf "%s\n" "$row"; tail -c 300000 "$f" | sed "s/\"isSidechain\":true/\"isSidechain\":false/" | jq -cRn --arg id "$n" "$3" 2>/dev/null; done; }
 do="$1"; shift; ids=""
 case "$do" in
   check)
-    need "$1"; go "$2"; v="$(cl "$1" --version 2>/dev/null </dev/null)"; echo "$(uname -sm), Claude Code ${v%% *}"
+    need "$1"; go "$2"; starts "$1"; v="$(cl "$1" --version 2>/dev/null </dev/null)"; echo "$(uname -sm), Claude Code ${v%% *}"
     cl "$1" auth status 2>/dev/null </dev/null | tr -d " " | grep -q "\"loggedIn\":true" || fail "account \"$1\" is not signed in there" ;;
   agents)
-    command -v claude >/dev/null 2>&1 || fail "claude not found"
+    command -v claude >/dev/null 2>&1 || fail "claude not found"; read=""; live=""; jq=""; command -v jq >/dev/null 2>&1 && jq=1
     for a in $(accts); do has "$a" || continue
-      out="$(cl "$a" agents --json $1 2>/dev/null </dev/null)"; case "$out" in "["*) ;; *) out=null ;; esac
-      printf "{\"account\":\"%s\",\"sessions\":%s}\n" "$a" "$out"; ids="$ids $(printf "%s" "$out" | grep -o "\"sessionId\": *\"[^\"]*\"" | cut -d"\"" -f4 | tr "\n" " ")"; done
-    [ -n "$2" ] && command -v jq >/dev/null 2>&1 || exit 0
-    for i in $(printf "%s\n" $ids | sort -u); do f="$(transcript "$i")" && tail -c 300000 "$f" | jq -cRn --arg id "$i" "$2" 2>/dev/null; done; exit 0 ;;
+      out="$(cl "$a" agents --json $1 2>/dev/null </dev/null)"; case "$out" in "["*) read=1 ;; *) out=null ;; esac
+      printf "{\"account\":\"%s\",\"sessions\":%s}\n" "$a" "$out"; ids="$ids $(printf "%s" "$out" | grep -o "\"sessionId\": *\"[^\"]*\"" | cut -d"\"" -f4 | tr "\n" " ")"
+      [ -n "$jq" ] && [ "$out" != null ] || continue; more="$(unlisted "$a" "$out")"
+      [ -z "$more" ] || printf "%s\n" "$more" | jq -cs --arg a "$a" "{account: \$a, sessions: .}"
+      more="$(printf "%s\n" "$more" | jq -r .sessionId)"; ids="$ids $more"; live="$live $more $(printf "%s" "$out" | jq -r ".[] | select(.pid) | .sessionId")"; done
+    [ -n "$read" ] || starts main
+    [ -n "$2" ] && [ -n "$jq" ] || exit 0
+    for i in $(printf "%s\n" $ids | sort -u); do f="$(transcript "$i")" && tail -c 300000 "$f" | jq -cRn --arg id "$i" "$2" 2>/dev/null; done
+    [ -z "$3" ] || for i in $(printf "%s\n" $live | sort -u); do subagents "$i" "$3" "$2"; done; exit 0 ;;
   run) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" --bg "$@" </dev/null ;;
   ask) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" -p "$@" </dev/null ;;
   open) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" "$@" ;;
@@ -1051,6 +1071,14 @@ NODE_INFO='[inputs | fromjson? | select(.isSidechain != true)] as $r
       text: ([$c[] | select(.type == "text") | .text] | last // "" | .[0:200]),
       prompt: ([$r[] | select(.type == "last-prompt") | .lastPrompt // empty] | last // "" | .[0:200]) }}}'
 
+# One subagent as a row, if it is in the middle of a turn and its session was not told of its end since. The ones that
+# work on a node are left out: they are in that node's list.
+NODE_SUB='[inputs | fromjson? | select(.type == "user" or .type == "assistant")] | last | $meta[0] as $m
+  | select(. != null and .timestamp > $end and ($m.agentType // "" | startswith("nodes:") | not))
+  | select(if .type == "assistant" then .message.stop_reason == null or .message.stop_reason == "tool_use"
+      else (.message.content | tostring | contains("[Request interrupted by user") | not) end)
+  | {sessions: [{sessionId: $id, parent: $parent, kind: "subagent", state: "working", name: ($m.description // $m.agentType // "subagent"), cwd}], account: "shared"}'
+
 # The answer to the last task. What a waiting message or a notification led to comes after the report it followed,
 # so that a late "nothing new" never stands in for the report.
 NODE_ANSWER='reduce (inputs | fromjson? | select(.isSidechain != true)) as $e ({l: [], c: null, q: false};
@@ -1110,15 +1138,15 @@ node_list() {
     say "${B}$n${N}  $N_HOST  account $N_ACCT  folder $N_DIR  $out"
   done
 }
-node_agents() { # [NAME...] [--all] [--json]
+node_agents() { # [NAME...] [--all] [--json] [--details] [--subagents]
   command -v jq >/dev/null 2>&1 || die "this needs jq"
-  local all="" json=0 info="" which="" n t rows; while [ $# -gt 0 ]; do case "$1" in
-    --all) all=--all ;; --json) json=1 ;; --details) json=1; info="$NODE_INFO" ;; -*) die "unknown option: $1" ;; *) which="$which $1" ;; esac; shift; done
+  local all="" json=0 info="" subs="" which="" n t rows; while [ $# -gt 0 ]; do case "$1" in
+    --all) all=--all ;; --json) json=1 ;; --details) json=1; info="$NODE_INFO" ;; --subagents) json=1; info="$NODE_INFO"; subs="$NODE_SUB" ;; -*) die "unknown option: $1" ;; *) which="$which $1" ;; esac; shift; done
   [ -n "$which" ] || which="local $(node_names)"
   for n in $which; do [ "$n" = local ] || node_load "$n"; done
   t="$(mktemp -d)"
   for n in $which; do
-    node_load "$n"; node_ssh 0 "$N_HOST" agents "$all" "$info" > "$t/$n" 2> "$t/$n.err" || echo failed > "$t/$n.bad" &
+    node_load "$n"; node_ssh 0 "$N_HOST" agents "$all" "$info" "$subs" > "$t/$n" 2> "$t/$n.err" || echo failed > "$t/$n.bad" &
   done; wait
   # Accounts that share "sessions" list each other's interactive sessions: show each session once.
   rows="$(for n in $which; do [ -f "$t/$n.bad" ] || jq -cs --arg n "$n" '(map(.details // {}) | add // {}) as $d | .[] | .account as $a | (.sessions // [])[]
@@ -1165,17 +1193,19 @@ node_continue() { # NAME ID PROMPT: a message to an agent, in the same conversat
   new="$(printf '%s\n' "$out" | sed $'s/\033\\[[0-9;]*m//g' | sed -n 's/^backgrounded · \([A-Za-z0-9]*\).*/\1/p' | head -1)"
   say "${G}Continued${N} on $n: agent ${B}${new:-$id}${N}"
 }
-node_logs() { # NAME ID [--recent|--answer]: the conversation so far (or its end, or the answer to the last task), as text
+node_logs() { # NAME ID [--recent|--json|--answer]: the conversation so far (or its end, or its end as one JSON object a line, or the answer to the last task)
   command -v jq >/dev/null 2>&1 || die "this needs jq"
   if [ "${3:-}" = --answer ]; then
     node_load "${1:-}"; node_id "${2:-}"; node_ssh 0 "$N_HOST" logs "$2" | jq -rRn "$NODE_ANSWER"; return; fi
-  node_load "${1:-}"; node_id "${2:-}"; local out; out="$(node_ssh 0 "$N_HOST" logs "$2" "$([ "${3:-}" != --recent ] || echo 300000)")" || exit 1
-  printf '%s\n' "$out" | jq -rR 'fromjson? | if .type == "attachment" and .attachment.type == "queued_command" and .attachment.commandMode == "prompt" and (.attachment.prompt | type) == "string" then {type: "user", message: {content: .attachment.prompt}} else . end
+  node_load "${1:-}"; node_id "${2:-}"; local out; out="$(node_ssh 0 "$N_HOST" logs "$2" "$([ "${3:-}" != --recent ] && [ "${3:-}" != --json ] || echo 300000)")" || exit 1
+  printf '%s\n' "$out" | jq -rR --arg form "${3:-}" 'fromjson? | if .type == "attachment" and .attachment.type == "queued_command" and .attachment.commandMode == "prompt" and (.attachment.prompt | type) == "string" then {type: "user", message: {content: .attachment.prompt}} else . end
     | select((.type == "user" or .type == "assistant") and (.isMeta | not)) | .type as $t | .message.content
-    | if type == "string" then (if $t == "user" then "> " else "" end) + . else .[] |
-        if .type == "text" then (if $t == "user" then "> " else "" end) + .text
-        elif .type == "tool_use" then "  [" + .name + "] " + ((.input.command // .input.file_path // .input.description // "") | tostring | .[0:150]) else empty end end
-    | gsub("[\u0000-\u0008\u000b-\u001f]"; "")'
+    | if type == "string" then {who: $t, text: .} else .[] |
+        if .type == "text" then {who: $t, text}
+        elif .type == "tool_use" then {who: "tool", name, text: ((if $form == "--json" then .input.description // .input.file_path // .input.command // .input.pattern
+          else .input.command // .input.file_path // .input.description end) // "" | tostring | .[0:150])} else empty end end
+    | if $form == "--json" then tojson
+      else (if .who == "user" then "> " elif .who == "tool" then "  [" + .name + "] " else "" end) + .text | gsub("[\u0000-\u0008\u000b-\u001f]"; "") end'
 }
 node_send() { # NAME SESSION-ID [--account A] [--dir D]: copy a session of this computer to a node
   local n="${1:-}" id="${2:-}" f="" d g; node_load "$n"; node_id "$id"; [ "$n" != local ] || die "give the node to send it to"; shift 2
@@ -1192,13 +1222,16 @@ node_send() { # NAME SESSION-ID [--account A] [--dir D]: copy a session of this 
 }
 node_wait() { # NAME ID: until the agent stops working, then its state and the conversation
   command -v jq >/dev/null 2>&1 || die "this needs jq"
-  node_load "${1:-}"; node_id "${2:-}"; local st bad=0
+  node_load "${1:-}"; node_id "${2:-}"; local st e bad=0 away=0
+  e="$(mktemp)"
   while :; do
-    if st="$("$SELF" node agents "$1" --all --json 2>/dev/null | jq -r --arg id "$2" '.[] | select(.id == $id) | .state // .status')" && [ -n "$st" ]; then bad=0
-    else bad=$((bad+1)); [ "$bad" -lt 3 ] || die "cannot see agent $2 on $1 (it may still be running; try: ccaccounts node agents $1 --all)"; fi
+    if st="$("$SELF" node agents "$1" --all --json 2>"$e" | jq -r --arg id "$2" '.[] | select(.id == $id) | .state // .status')" && [ -n "$st" ]; then bad=0; away=0
+    elif [ -s "$e" ]; then away=$((away+1)) # no answer from the computer: the agent goes on without us, so keep trying for about an hour
+      [ "$away" -lt "${CCACCOUNTS_WAIT_TRIES:-240}" ] || { rm -f "$e"; die "$1 does not answer (agent $2 may still be running there)"; }; sleep "${CCACCOUNTS_WAIT_PAUSE:-10}"
+    else bad=$((bad+1)); [ "$bad" -lt 3 ] || { rm -f "$e"; die "cannot see agent $2 on $1 (try: ccaccounts node agents $1 --all)"; }; fi
     case "$st" in working|busy|"") sleep 5 ;; *) break ;; esac
   done
-  say "state: $st"; node_logs "$1" "$2"
+  rm -f "$e"; say "state: $st"; node_logs "$1" "$2"
 }
 cmd_node() {
   local sub="${1:-list}" n; [ $# -gt 0 ] && shift

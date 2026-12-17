@@ -57,9 +57,9 @@ const meta = (info: Info) =>
     .join(' · ')
 const doing = (row: Row) => line((isLive(row) && row.info.tool) || row.info.text || row.info.prompt || '')
 
-const cli = async ($: EngineInterface, args: readonly string[]) => {
+const cli = async ($: EngineInterface, args: readonly string[], timeoutMs = 60000) => {
   try {
-    const ran = await $.process.run(['ccaccounts', 'node', ...args], { timeoutMs: 60000 })
+    const ran = await $.process.run(['ccaccounts', 'node', ...args], { timeoutMs })
     return { ok: ran.exitCode === 0, out: clean(ran.stdout).trim(), err: clean(ran.stderr).trim() }
   } catch (error) {
     return { ok: false, out: '', err: String(error) }
@@ -76,6 +76,8 @@ const listNodes = async ($: EngineInterface): Promise<Node[]> => {
     .map(([name = '', , account = '', dir = '']) => ({ name, account, dir }))
 }
 
+// The last read, for hooks that wait: all their reads of $.state see the moment they began.
+let latest: Snapshot | undefined
 const load = async ($: EngineInterface) => {
   try {
     const nodes = await listNodes($)
@@ -100,7 +102,12 @@ const load = async ($: EngineInterface) => {
     }
     const at = await $.clock.now()
     // A failed read keeps the last rows, with the reason beside them.
-    await update($, snapshot, old => ({ rows: rows ?? old.rows, nodes, error: ran.err || (rows ? '' : 'could not read the agents'), at }))
+    // So does a node that did not answer: its agents go on.
+    const lost = nodes.filter(node => ran.err.includes(`${node.name}: `)).map(node => node.name)
+    const old = (latest ?? (await read($, snapshot))).rows
+    const now: Snapshot = { rows: rows ? [...rows, ...old.filter(row => lost.includes(row.node))] : old, nodes, error: ran.err || (rows ? '' : 'could not read the agents'), at }
+    latest = now
+    await update($, snapshot, () => now)
     const there = (rows ?? []).filter(row => row.node !== 'local' && isLive(row))
     const waiting = there.filter(row => look(row.state).rank === 0).length
     $.ui.status(there.length ? `nodes: ${there.length} active${waiting ? `, ${waiting} waiting for you` : ''} (ctrl+x n)` : undefined)
@@ -111,11 +118,18 @@ const load = async ($: EngineInterface) => {
 
 // One read at a time: whoever asks during one waits for that one.
 let running: Promise<void> | undefined
-const refresh = ($: EngineInterface) => {
-  running ??= load($).finally(() => {
-    running = undefined
+// A hook has a budget of its own time, and only its own calls stop that clock: awaiting another hook's promise spends it.
+// So waiting is a call too.
+const nap = ($: EngineInterface, seconds = 0.5) => $.process.run(['sleep', String(seconds)])
+const refresh = async ($: EngineInterface) => {
+  const other = running
+  for (let i = 0; other && running === other && i < 150; i += 1) await nap($)
+  if (other && running !== other) return
+  const mine = load($).finally(() => {
+    if (running === mine) running = undefined
   })
-  return running
+  running = mine
+  await mine
 }
 
 const go = async ($: EngineInterface, next: View, key: string) => {
@@ -171,7 +185,7 @@ const describe = (snap: Snapshot) =>
 
 // A subagent of type nodes:NODE never calls a model here: each request of its loop is answered by an agent on the node.
 // This prompt is read only if that fails.
-const PROMPT = 'You stand in for an agent on another computer that could not be reached. Do not do the task. Reply only: "The nodes plugin could not reach the other computer."'
+const PROMPT = 'You stand in for an agent on another computer that the nodes plugin lost sight of. Do not do the task. Reply only: "The nodes plugin stopped watching this agent before it ended. The agent is most likely still running: find its ID with `ccaccounts node agents`, then run `ccaccounts node wait NODE ID` in the background for its report. Do not start the task again."'
 const about = (node: string) =>
   `Runs a task on the user's other computer "${node}", as a full Claude Code agent there with that computer's files, tools and processor. Use when the user wants work done on ${node}; start several at once for parallel work. It sees nothing of this conversation and none of this computer's files: uncommitted changes here are not there. The model parameter applies. The prompt may start with lines "dir: FOLDER" (default: the same project folder there, if it exists) and "effort: low|medium|high|xhigh|max"; write them only if the user asked for them or the task needs them. To go on with it or to steer it while it works, send it a message.`
 
@@ -199,16 +213,13 @@ const nodeOf = async ($: EngineInterface, agentId: string) => {
 
 // A few SSH connections at a time: sshd drops some when many open at once.
 let open = 0
-const queue: (() => void)[] = []
 const ssh = async ($: EngineInterface, args: readonly string[]) => {
-  if (open >= 5) await new Promise<void>(resolve => queue.push(resolve))
-  else open += 1
+  while (open >= 5) await nap($)
+  open += 1
   try {
     return await cli($, args)
   } finally {
-    const next = queue.shift()
-    if (next) next()
-    else open -= 1
+    open -= 1
   }
 }
 
@@ -273,7 +284,7 @@ const steer = async ($: EngineInterface, to: string, message: string): Promise<{
     }
   }
   if (!/^[0-9a-f]{8}$/.test(name)) return undefined
-  const find = async () => (await read($, snapshot)).rows.find(row => row.node !== 'local' && row.id === name)
+  const find = async () => (latest ?? (await read($, snapshot))).rows.find(row => row.node !== 'local' && row.id === name)
   let row = await find()
   // Twice: the first may be a read that began before this agent did.
   for (let tries = 0; !row && tries < 2; tries += 1) {
@@ -381,7 +392,7 @@ export const register: Register = on => {
       let row: Row | undefined
       while (!next.signal.aborted) {
         await refresh($)
-        row = (await read($, snapshot)).rows.find(one => one.node === node && one.id === id)
+        row = latest?.rows.find(one => one.node === node && one.id === id)
         missed = row ? 0 : missed + 1
         if (steering.get(agentId)) missed = 0
         // A message that came in as it ended starts it again: look once more.
@@ -392,7 +403,9 @@ export const register: Register = on => {
           shown = now
           yield { kind: 'thinking', index: 0, text: `${now}\n` }
         }
-        await $.process.run(['sleep', '4'])
+        // Reading the list costs a little of this hook's budget each time. Past half of it, one long call does the waiting.
+        if (next.budget.remainingMs > next.budget.ms / 2) await nap($, 4)
+        else if (!(await cli($, ['wait', node, id], 590000)).ok) await nap($, 30)
       }
       if (next.signal.aborted) return
       const said = await ssh($, ['logs', node, id, '--answer'])
@@ -439,7 +452,7 @@ export const register: Register = on => {
     const ran = await next(e)
     if (ran.deny !== undefined) return ran
     await refresh($)
-    const snap = await read($, snapshot)
+    const snap = latest ?? (await read($, snapshot))
     if (snap.nodes.length === 0) return ran
 
     return { ...ran, context: [...(ran.context ?? []), describe(snap)] }

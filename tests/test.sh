@@ -153,14 +153,16 @@ cat > "$T/fakebin/ssh" <<'S'
 #!/bin/sh
 for c in "$@"; do host="$prev"; prev="$c"; done
 [ "$host" = me@down ] && { echo "ssh: no route" >&2; exit 255; }
+[ -s "$NODE_HOME/away" ] && { sed -i.bak 1d "$NODE_HOME/away"; echo "ssh: lost" >&2; exit 255; }
 cd "$NODE_HOME" && HOME="$NODE_HOME" exec sh -c "$c"
 S
 cat > "$NH/.local/bin/claude" <<'S'
 #!/bin/sh
+[ ! -e "$HOME/broken" ] || { echo "Error: no binary" >&2; exit 126; }
 case "$1 $2" in
   "--version "*) echo "2.1.347 (Claude Code)" ;;
   "auth status") echo '{ "loggedIn": true }' ;;
-  "agents --json") echo '[{"id":"abc12345","sessionId":"abc12345-x","kind":"background","state":"working","name":"job","cwd":"/w","startedAt":1}]' ;;
+  "agents --json") echo '[{"id":"abc12345","sessionId":"abc12345-x","kind":"background","state":"working","name":"job","cwd":"/w","startedAt":1}]' | sed "s/working/$(cat "$HOME/state" 2>/dev/null || echo working)/" ;;
   "--bg "*) printf 'DIR=%s\n' "$(pwd)" > "$HOME/ran"; for a in "$@"; do printf '[%s]\n' "$a" >> "$HOME/ran"; done; echo "backgrounded · abc12345 · job" ;;
   "-p "*) for a in "$@"; do last="$a"; done; echo "ANSWER $last" ;;
   "stop "*) echo "stopped $2"; echo "$2" >> "$HOME/stopped" ;;
@@ -178,6 +180,25 @@ if run node add other me@box --account nosuch; then fail "node with an unknown a
 "$CA" node agents office > "$T/out" 2>&1; grep -q '^office *abc12345 *working' "$T/out" && ok || fail "node agents lists the node's agents"
 [ "$("$CA" list --json | jq -c '[.default, (.accounts[] | select(.name == "main") | .email), .nodes[0].name, .nodes[0].folder, (.items | length > 10)]')" = '["work","me@personal.test","office","~/work dir",true]' ] && ok || fail "list --json"
 "$CA" node check office | grep -q 'Claude Code 2.1.347' && ok || fail "node check"
+touch "$NH/broken"; "$CA" node agents office > "$T/out" 2>&1; grep -q 'office: Claude Code does not start.*no binary' "$T/out" && ok || fail "node agents says that Claude Code is broken there"
+"$CA" node check office > "$T/out" 2>&1 || true; grep -q "does not start" "$T/out" && ok || fail "node check says that Claude Code is broken there"; rm "$NH/broken"
+# A running session whose own file is damaged (one } too many), with one subagent at work, one that ended, one stopped, one on a node.
+mkdir -p "$NH/.claude/sessions" "$NH/.claude/projects/p/lost-1/subagents"
+bash -c 'exec -a claude sleep 60' & lost=$!
+printf '{"pid":%s,"sessionId":"lost-1","cwd":"/w","kind":"interactive","name":"left out","status":"idle","startedAt":1}}' "$lost" > "$NH/.claude/sessions/$lost.json"
+printf '%s\n' '{"type":"user","message":{"content":"go"}}' '{"type":"queue-operation","operation":"enqueue","timestamp":"2026-01-01T00:00:09Z","content":"<task-id>a3</task-id>"}' > "$NH/.claude/projects/p/lost-1.jsonl"
+for i in "a1 tool_use general-purpose" "a2 end_turn general-purpose" "a3 tool_use general-purpose" "a4 tool_use nodes:x"; do read -r id stop type <<< "$i"; f="$NH/.claude/projects/p/lost-1/subagents/agent-$id"
+  printf '{"agentType":"%s","description":"sub %s"}' "$type" "$id" > "$f.meta.json"
+  printf '{"type":"assistant","isSidechain":true,"cwd":"/w","timestamp":"2026-01-01T00:00:05Z","message":{"model":"m","stop_reason":"%s","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}\n' "$stop" > "$f.jsonl"; done
+[ "$("$CA" node agents office --subagents | jq -c '[.[] | select(.sessionId != "abc12345-x") | [.name, .parent, .state // .status, .info.tool]] | sort')" = '[["left out",null,"busy",null],["sub a1","lost-1","working","Bash ls"]]' ] && ok || { "$CA" node agents office --subagents; fail "a session Claude Code leaves out, and its working subagent"; }
+"$CA" node logs office agent-a1 --json | grep -q '"name":"Bash"' && ok || fail "node logs of a subagent"
+kill "$lost"; wait "$lost" 2>/dev/null || true
+"$CA" node agents office --subagents | grep -q 'left out' && fail "a session that ended is listed" || ok
+echo done > "$NH/state"; printf '1\n2\n3\n4\n5\n' > "$NH/away"
+CCACCOUNTS_WAIT_PAUSE=0 "$CA" node wait office abc12345 > "$T/out" 2>&1; grep -q 'state: done' "$T/out" && grep -q 'all done' "$T/out" && ok || { cat "$T/out"; fail "node wait outlasts a lost connection"; }
+printf '1\n2\n3\n4\n5\n' > "$NH/away"
+if CCACCOUNTS_WAIT_PAUSE=0 CCACCOUNTS_WAIT_TRIES=2 "$CA" node wait office abc12345 > "$T/out" 2>&1; then fail "node wait without an end"; else grep -q 'may still be running' "$T/out" && ok || fail "node wait says that the agent may still run"; fi
+rm -f "$NH/state" "$NH/away"
 if run ui; then fail "ui without a terminal"; else ok; fi
 python3 - "$CA" > "$T/out" 2>&1 <<'P' && ok || { cat "$T/out"; fail "ui opens in a terminal, shows the agents and quits"; }
 import os, pty, select, sys, time
@@ -206,6 +227,7 @@ PROMPT="it's \"q\" \$HOME; touch pwned ğ"
 grep -qF "[$PROMPT]" "$NH/ran" && grep -qF -- "[--effort]" "$NH/ran" && grep -q 'DIR=.*/work dir$' "$NH/ran" && [ ! -e "$NH/work dir/pwned" ] && ok || fail "the prompt reaches the node unchanged"
 [ "$("$CA" node ask office "$PROMPT")" = "ANSWER $PROMPT" ] && ok || fail "node ask prints the answer"
 [ "$("$CA" node logs office abc12345)" = "> hello"$'\n'"all done" ] && ok || fail "node logs shows the conversation"
+[ "$("$CA" node logs office abc12345 --json | jq -r '.who + ":" + .text' | paste -sd, -)" = "user:hello,assistant:all done" ] && ok || fail "node logs --json prints one entry a line"
 [ "$("$CA" node logs office abc12345 --answer)" = "all done" ] && ok || fail "node logs --answer prints the last answer"
 printf '%s\n' "{\"cwd\":\"$NH/work dir\"}" >> "$NH/.claude/projects/p/abc12345-x.jsonl"
 # It is working: the message goes into its screen, and nothing is stopped.

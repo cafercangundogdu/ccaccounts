@@ -179,6 +179,7 @@ Agents, nodes, accounts, usage and health, live in the terminal (needs `python3`
 - Write a task and press Enter: an agent starts on the computer named above the line. Tab turns the line into a message to the selected agent.
 - `/` lists every command and completes names: `/on office`, `/model opus`, `/effort high`, `/stop`, `/default work`, `/share work skills`, `/node add`, `/doctor --fix`.
 - On an empty line, ↑ ↓ move, ← → change the screen and Enter opens the selected agent in this terminal. ctrl+z brings you back and the agent keeps running.
+- The list shows the latest three finished agents of each computer; `/finished` shows them all. On the right, the conversation: questions, answers, and the steps between them in one line.
 - The mouse works too. To select text, hold Option (Shift on Linux), or turn the mouse off with `/mouse`.
 
 ### Inside Claude Code

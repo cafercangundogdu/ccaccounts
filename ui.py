@@ -32,13 +32,19 @@ LOOKS = {
     "idle": ("○", "dim", "idle", 2),
     "done": ("✓", "dim", "done", 3),
     "failed": ("✗", "bad", "failed", 3),
-    "stopped": ("■", "dim", "stopped", 4),
+    "stopped": ("■", "dim", "stopped", 3),
     "ok": ("✓", "ok", "ok", 0),
     "problem": ("✗", "bad", "problem", 0),
     "unknown": ("·", "dim", "", 0),
 }
 ALIASES = {"busy": "working", "blocked": "waiting"}
-SGR = {"": "", "b": "1", "dim": "2", "ok": "32", "wait": "33", "bad": "31", "acc": "36", "accb": "1;36", "tab": "7;1"}
+# The screen's own colours, for a dark and a light terminal: (exact, nearest of the 256 that every terminal has)
+DARK = {"back": ("151c22", 234), "ink": ("d9e1e8", 253), "dim": ("8797a5", 246), "line": ("2c3842", 238), "acc": ("74b8f0", 75), "on": ("0d1216", 233),
+        "pick": ("21374a", 24), "soft": ("a3b4c3", 152), "ok": ("6cc890", 78), "wait": ("e3ab55", 179), "bad": ("f08a84", 210)}
+LIGHT = {"back": ("fbfcfd", 231), "ink": ("1d2730", 235), "dim": ("5d6b78", 242), "line": ("c9d2da", 252), "acc": ("0b62a8", 25), "on": ("ffffff", 231),
+         "pick": ("d8e7f4", 189), "soft": ("4b5966", 240), "ok": ("1c7a46", 29), "wait": ("96590a", 94), "bad": ("b3302f", 124)}
+EXACT = os.environ.get("COLORTERM", "") in ("truecolor", "24bit")
+RECENT = 3  # finished agents of one computer that show without /finished
 BIG = ("memory", "history", "sessions")  # shared items worth a question before they change
 
 
@@ -83,7 +89,7 @@ def wrap(text, room):
                 at += 1
             at = max(1, at)
             space = line.rfind(" ", 1, at + 1)
-            if space > room // 2:
+            if space > room // 4:
                 lines.append(line[:space])
                 line = line[space + 1:]
             else:
@@ -111,6 +117,159 @@ def spread(left, right, room):
     """Two ends of one line."""
     need = sum(width(t) for _, t in right)
     return fit(left, max(0, room - need - 1)) + [("", " ")] + right
+
+
+def flow(parts, room, first="", rest=""):
+    """[(style, text)] as lines of at most `room` cells, the first led by `first` and the others by `rest`."""
+    plain, styles = "".join(t for _, t in parts), [style for style, t in parts for _ in t]
+    lines, at = [], 0
+    for piece in wrap(plain, max(4, room - width(rest))):
+        at = max(at, plain.find(piece, at))
+        line = [("dim", rest if lines else first)]
+        for c, style in zip(piece, styles[at:]):
+            if line[-1][0] == style and len(line) > 1:
+                line[-1] = (style, line[-1][1] + c)
+            else:
+                line.append((style, c))
+        lines.append(line)
+        at += len(piece)
+    return lines
+
+
+def inline(text, base=""):
+    """One line of markdown without its marks."""
+    parts, at = [], 0
+    for m in re.finditer(r"`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\([^)\s]+\)", text):
+        parts.append((base, text[at:m.start()]))
+        if m[1]:
+            parts.append(("acc", m[1]))
+        elif m[2]:
+            parts += [("b" if style == "" else style, t) for style, t in inline(m[2])]
+        else:
+            parts.append((base, m[3]))
+        at = m.end()
+    return [p for p in parts + [(base, text[at:])] if p[1]]
+
+
+def table(rows, room):
+    """Rows of cells as columns; a cell too long for its column goes on below."""
+    cells = [[inline(c, "b" if i == 0 else "") for c in row] for i, row in enumerate(rows)]
+    count = max(len(row) for row in rows)
+    size = [max([1] + [sum(width(t) for _, t in row[c]) for row in cells if c < len(row)]) for c in range(count)]
+    if count * 8 > room:  # no room for columns
+        return [line for row in cells for line in flow([p for c in row for p in c + [("", "  ")]], room)]
+    while sum(size) + 2 * (count - 1) > room:
+        size[size.index(max(size))] -= 1
+    lines = []
+    for i, row in enumerate(cells):
+        tall = [flow(row[c], size[c]) if c < len(row) else [] for c in range(count)]
+        for y in range(max(len(t) for t in tall)):
+            line = []
+            for c in range(count):
+                line += fit(tall[c][y] if y < len(tall[c]) else [], size[c]) + [("", "  ")] * (c < count - 1)
+            lines.append(line)
+        if i == 0:
+            lines.append([("line", "─" * (sum(size) + 2 * (count - 1)))])
+    return lines
+
+
+def markdown(text, room):
+    lines, rows, fence = [], [], False
+    for line in text.split("\n") + [None]:
+        if line is not None and not fence and re.match(r"\s*\|.*\|\s*$", line):
+            if not re.match(r"[\s|:-]+$", line):
+                rows.append([c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip()[1:-1])])
+            continue
+        if rows:
+            lines += table(rows, room)
+            rows = []
+        if line is None:
+            break
+        if re.match(r"\s*(```|~~~)", line):
+            fence = not fence
+            continue
+        head, item = re.match(r"#+\s+(.*)", line), re.match(r"(\s*)([-*+]|1?\d[.)])\s+(.*)", line)
+        if fence:
+            lines += flow([("dim", line)], room, "  ", "  ")
+        elif head:
+            lines += flow([("b", head[1].replace("**", "").replace("`", ""))], room)
+        elif re.match(r"\s*([-*_])(\s*\1){2,}\s*$", line):
+            lines.append([("line", "─" * room)])
+        elif item:
+            lead = item[1][:8] + ("•" if item[2] in "-*+" else item[2]) + " "
+            lines += flow(inline(item[3]), room, lead, " " * len(lead))
+        elif line.startswith("> "):
+            lines += flow(inline(line[2:], "dim"), room, "│ ", "│ ")
+        elif line.strip() or lines and lines[-1]:
+            lines += flow(inline(line), room) if line.strip() else [[]]
+    return lines
+
+
+def step(name, text):
+    """What a tool call does, in a few words."""
+    text = re.sub(r"^(cd \S+ *(&&|;) *)+| *<<-?['\"]?\w.*", "", one(text))
+    return f"{name}: {text}" if text else name
+
+
+def told(text):
+    """What a user's entry is: (what was written, [what Claude Code itself reported in it])"""
+    notes = [one(re.sub(r"&lt;|&gt;|&quot;|&amp;", lambda m: {"&lt;": "<", "&gt;": ">", "&quot;": '"', "&amp;": "&"}[m[0]], m[1]))
+             for m in re.finditer(r"<task-notification>.*?<summary>(.*?)</summary>.*?(?:</task-notification>|$)", text, re.S)]
+    text = re.sub(r"<task-notification>.*?(</task-notification>|$)", "", text, flags=re.S)
+    command = re.search(r"<command-name>(.*?)</command-name>", text, re.S)
+    if command:
+        args = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
+        return one(f"{command[1]} {args[1] if args else ''}"), notes
+    text = re.sub(r"<(system-reminder|local-command-\w+|bash-std\w+)>.*?(</\1>|$)", "", text, flags=re.S)
+    text = re.sub(r"</?pasted_content[^>]*>\n?", "", text)
+    if text.startswith("This session is being continued from a previous conversation"):
+        return "", notes + ["The earlier conversation was summarized"]
+    if text.startswith("[Request interrupted"):
+        return "", notes + ["Interrupted"]
+    return text.strip(), notes
+
+
+def talk(entries, room):
+    """A conversation as lines: what was asked, what was answered, and the steps between in one line."""
+    lines, steps, last = [], [], None
+
+    def put(kind, new):
+        nonlocal last
+        if lines and not (kind == last == "note"):
+            lines.append([])
+        lines.extend(new)
+        last = kind
+
+    def flush():
+        if steps:
+            put("note", [[("dim", cut(f"· {steps[-1]}" if len(steps) == 1 else f"· {len(steps)} steps, last {steps[-1]}", room))]])
+            steps.clear()
+
+    for entry in entries:
+        text = clean(entry.get("text"))
+        if entry.get("who") == "tool":
+            steps.append(step(one(entry.get("name")), text))
+            continue
+        notes = []
+        if entry.get("who") == "user":
+            text, notes = told(text)
+        if not text.strip() and not notes or text.strip() == "No response requested.":
+            continue
+        flush()
+        for note in notes:
+            put("note", [[("dim", cut(f"↳ {note}", room))]])
+        if not text.strip():
+            continue
+        if entry.get("who") == "user":
+            asked = [line for part in text.strip().split("\n") for line in flow([("acc", part)], room, "  ", "  ")]
+            asked[0][0] = ("accb", "› ")
+            if len(asked) > 10:  # a long brief: the answer matters more here
+                asked[8:] = [[("dim", f"  … {len(asked) - 8} more lines")]]
+            put("asked", asked)
+        else:
+            put("said", markdown(text.strip(), room))
+    flush()
+    return lines
 
 
 def ago(then, now):
@@ -156,7 +315,7 @@ class App:
         self.jobs = set()
         self.tab, self.sel, self.keys = 0, [0] * 5, [None] * 5
         self.agents, self.setup, self.checks, self.usages, self.health = None, None, {}, {}, None
-        self.agents_note, self.logs, self.hidden, self.find = "", {}, False, ""
+        self.agents_note, self.logs, self.finished, self.find = "", {}, False, ""  # finished: show all of them
         self.mode, self.target, self.model, self.effort, self.folder = "new", "local", "default", "default", ""
         self.line, self.at, self.pick, self.inside = "", 0, 0, -1
         self.note, self.note_style, self.question, self.quit = "", "wait", None, False
@@ -208,7 +367,7 @@ class App:
         if now >= self.next["agents"]:
             # Rarely when nobody looks: it starts claude once for every account.
             self.next["agents"] = now + (5 if now - self.last_key < 180 and self.tab == AGENTS else 20)
-            self.work("agents", lambda: self.cli("node", "agents", "--all", "--details"), self.got_agents)
+            self.work("agents", lambda: self.cli("node", "agents", "--all", "--details", "--subagents"), self.got_agents)
         if now >= self.next["setup"]:
             self.next["setup"] = now + 60
             self.work("setup", lambda: self.cli("list", "--json"), self.got_setup)
@@ -224,7 +383,7 @@ class App:
             self.read_health()
         row = self.row() if self.tab == AGENTS else None
         if row and now - self.moved > 0.15 and self.logs.get(row["key"], (None, ""))[0] != row["sign"]:
-            self.work("log", lambda: self.cli("node", "logs", row["node"], row["session"], "--recent"), lambda got: self.got_log(row, got))
+            self.work("log", lambda: self.cli("node", "logs", row["node"], row["session"], "--json"), lambda got: self.got_log(row, got))
 
     def got_agents(self, got):
         worked, out, said = got
@@ -246,12 +405,20 @@ class App:
                 state = "unknown"
             seen = stamp(info.get("at")) or (a.get("startedAt") or 0) / 1000
             doing = (info.get("tool") if state in ("working", "waiting") else "") or info.get("text") or info.get("prompt") or ""
+            tool, _, what = str(doing).partition(" ") if doing == info.get("tool") else ("", "", "")
+            doing = step(tool, what) if tool else re.sub(r"[*`]{1,2}", "", str(doing))
             about = [re.sub(r"^claude-", "", info.get("model") or ""), f"{round(info['tokens'] / 1000)}k context" if info.get("tokens") else "", "" if info.get("branch") == "HEAD" else info.get("branch") or ""]
             node, session = str(a.get("node")), str(a.get("sessionId") or "")
-            rows.append({"key": f"{node}/{session}", "node": node, "id": a.get("id") or "", "session": session, "state": state, "account": one(a.get("account")), "folder": one(a.get("cwd")),
-                         "name": one(a.get("name")) or "unnamed", "doing": one(doing), "about": " · ".join(one(x) for x in about if x), "seen": seen,
+            rows.append({"key": f"{node}/{session}", "node": node, "id": a.get("id") or "", "session": session, "parent": f"{node}/{a['parent']}" if a.get("parent") else "", "state": state, "account": one(a.get("account")), "folder": one(a.get("cwd")),
+                         "name": one(a.get("name")) or "unnamed", "doing": one(doing), "search": one(info.get("text")), "about": " · ".join(one(x) for x in about if x), "seen": seen,
                          "sign": (state, info.get("at"), info.get("tokens"))})
-        self.agents = sorted(rows, key=lambda r: (r["node"] != "local", r["node"], LOOKS[r["state"]][3], -r["seen"]))
+        busy = {r["parent"] for r in rows}
+        for r in rows:  # it rests, but its subagents work
+            if r["key"] in busy and r["state"] in ("idle", "done"):
+                r["state"] = "working"
+        rows.sort(key=lambda r: (r["node"] != "local", r["node"], LOOKS[r["state"]][3], -r["seen"]))
+        # Subagents stand under the session they work for.
+        self.agents = [x for r in rows if not r["parent"] for x in [r, *(s for s in rows if s["parent"] == r["key"])]]
         started = next((r for r in self.agents if (r["node"], r["id"]) == self.fresh), None)
         if started:
             self.keys[AGENTS], self.fresh = started["key"], None
@@ -273,7 +440,13 @@ class App:
     def got_log(self, row, got):
         worked, out, said = got
         # What was read is for the state it was asked in; if the agent went on since, it is read again.
-        self.logs[row["key"]] = (row["sign"], clean(out).strip("\n ") if worked else said)
+        entries = []
+        for line in out.splitlines() if worked else []:
+            try:
+                entries.append(json.loads(line))
+            except ValueError:
+                pass
+        self.logs[row["key"]] = (row["sign"], entries if worked else [{"who": "assistant", "text": said}])
 
     def read_usage(self, name):
         self.usages[name] = None
@@ -319,10 +492,17 @@ class App:
     def rows(self):
         if self.tab == AGENTS:
             rows = self.agents or []
-            if self.hidden:
-                rows = [r for r in rows if LOOKS[r["state"]][3] < 3]
             if self.find:
-                rows = [r for r in rows if self.find.lower() in " ".join([r["node"], r["name"], r["folder"], r["doing"], r["account"], r["state"]]).lower()]
+                return [r for r in rows if self.find.lower() in " ".join([r["node"], r["name"], r["folder"], r["doing"], r["search"], r["account"], r["state"]]).lower()]
+            if not self.finished:
+                shown, count = [], {}
+                for r in rows:
+                    if LOOKS[r["state"]][3] == 3:
+                        count[r["node"]] = count.get(r["node"], 0) + 1
+                        if count[r["node"]] > RECENT:
+                            continue
+                    shown.append(r)
+                return shown
             return rows
         if self.tab == HEALTH:
             return self.health or []
@@ -388,10 +568,11 @@ class App:
         items = [i["name"] for i in (self.setup or {}).get("items", [])]
         extra = self.account_names()
         if row and self.tab == AGENTS:
-            own.append(["/open", f"Open \"{row['name']}\" in this terminal", [], "", False])
+            if not row["parent"]:
+                own.append(["/open", f"Open \"{row['name']}\" in this terminal", [], "", False])
             if row["id"] and LOOKS[row["state"]][3] < 3:
                 own.append(["/stop", f"Stop \"{row['name']}\"", [], "", False])
-            if row["node"] == "local" and others:
+            if row["node"] == "local" and others and not row["parent"]:
                 own.append(["/send", f"Copy \"{row['name']}\" to another computer", [others], "NODE", True])
         if row and self.tab == NODES:
             own.append(["/open", f"Claude Code on {row['label']}", [], "", False])
@@ -403,7 +584,7 @@ class App:
             ["/effort", "Effort for new agents", [EFFORTS], "LEVEL", True],
             ["/dir", "Folder for new agents", [], "FOLDER, or nothing for the usual one", False],
             ["/find", "Show only the agents with these words", [], "WORDS, or nothing for all", False],
-            ["/finished", "Hide or show finished agents", [], "", False],
+            ["/finished", "Only the latest finished agents" if self.finished else "Show every finished agent", [], "", False],
             ["/default", "Which account plain claude opens", [self.account_names(True)], "ACCOUNT", True],
             ["/node add", "Add a computer", [], "NAME USER@HOST [--account A] [--dir D]", True],
             ["/node remove", "Forget a computer; nothing changes there", [others], "NODE", True],
@@ -516,6 +697,8 @@ class App:
         row = self.row()
         if not row:
             return self.say("No agent is selected.")
+        if row["parent"]:
+            return self.say("A subagent takes messages only from the session it works for.")
         if not row["id"]:
             return self.say("Another terminal has that session open. Enter on an empty line opens a copy of it.")
         self.clear()
@@ -561,6 +744,8 @@ class App:
                 self.hand_over([CLI, "node", "open", row["node"]])
             elif self.tab == ACCOUNTS:
                 self.hand_over([row["command"]])
+            elif row["parent"]:
+                self.say("A subagent has no screen of its own. Its conversation is shown here.")
             elif row["id"]:
                 self.hand_over([CLI, "node", "attach", row["node"], row["id"]])
             else:  # open in another terminal: a copy, the original stays as it is
@@ -584,7 +769,7 @@ class App:
             self.find = rest
             self.go(AGENTS)
         elif name == "/finished":
-            self.hidden = not self.hidden
+            self.finished = not self.finished
             self.go(AGENTS)
         elif name == "/default":
             self.act(["default", first], tab=ACCOUNTS, key=first)
@@ -738,6 +923,8 @@ class App:
                 self.select(what[1])
             elif what[0] == "menu" and what[1] < len(menu):
                 self.take(menu[what[1]], True)
+            elif what[0] == "finished":
+                self.do("/finished", [], "")
             elif what[0] == "mode":
                 self.mode = what[1]
             elif what[0] == "item":
@@ -756,18 +943,27 @@ class App:
 
     def list_lines(self, room):
         """[(parts, row number or None)]"""
-        lines, last, now = [], None, time.time()
-        for i, r in enumerate(self.rows()):
+        lines, last, now, rows = [], None, time.time(), self.rows()
+
+        def more():
+            """The line that stands for the finished agents left out."""
+            count = sum(r["node"] == last and LOOKS[r["state"]][3] == 3 for r in self.agents or []) - RECENT
+            if self.tab == AGENTS and count > 0 and not self.find:
+                lines.append((spread([("dim", "   only the latest" if self.finished else f"   {count} more finished")], [("dim", "/finished ")], room), "finished"))
+
+        for i, r in enumerate(rows):
             sign, style, says, _ = LOOKS[r["state"]]
             name, right, below = r.get("label") or r["name"], "", [("dim", r.get("doing", ""))]
             if self.tab == AGENTS:
                 if r["node"] != last:
                     if last is not None:
+                        more()
                         lines.append(([], None))
                     last = r["node"]
-                    lines.append(([("b", place(last))], None))
+                    lines.append(([("b", " " + place(last))], None))
                 right = ago(r["seen"], now)
-                below = [("wait", "waiting for you: ")] * (r["state"] == "waiting") + [("dim", r["doing"] or says)]
+                # What an agent does matters while it works; what it said is in its conversation.
+                below = [("wait", r["doing"] or says)] if r["state"] == "waiting" else [("dim", r["doing"] or says)] if r["state"] == "working" else None
             elif self.tab == NODES:
                 right = f"{r['count']} agent{'' if r['count'] == 1 else 's'}" if r["count"] else ""
             elif self.tab == ACCOUNTS:
@@ -778,8 +974,13 @@ class App:
                 fullest = max(r["bars"], key=lambda b: b[1], default=None)
                 below = [("dim", f"{fullest[0]}: {fullest[2]}" if fullest else r["said"])]
             on = i == self.sel[self.tab]
-            lines.append((spread([(style, f" {sign} "), ("b" if on else "", name)], [("dim", f"{right} ")] if right else [], room), i))
-            lines.append((fit([("", "   "), *below], room), i))
+            quiet = self.tab == AGENTS and LOOKS[r["state"]][3] == 3
+            pad = "   " if r.get("parent") else ""
+            lines.append((spread([(style, f"{pad} {sign} "), ("b" if on else "dim" if quiet else "", name)], [("dim", f"{right} ")] if right else [], room), i))
+            if below:
+                lines.append((fit([("", pad + "   "), *below], room - 1), i))
+        if last is not None:
+            more()
         if not lines:
             empty = {AGENTS: "Looking for agents…" if self.agents is None else f"No agent has \"{self.find}\". Esc shows all." if self.find else "No agents. Write a task below to start one."}
             lines.append(([("dim", " " + empty.get(self.tab, "Reading…"))], None))
@@ -791,18 +992,16 @@ class App:
         if not r:
             return [], [], None
         sign, style, says, _ = LOOKS[r["state"]]
-        rule = [("dim", "─" * room)]
+        rule = [("line", "─" * room)]
         if self.tab == AGENTS:
-            head = [[("b", r["name"])], [(style, f"{sign} {says}"), ("dim", " · " + " · ".join(x for x in [place(r["node"]), r["about"], r["account"], r["folder"]] if x))], rule]
-            text = self.logs.get(r["key"], (None, None))[1]
-            if text is None:
+            folder = re.sub(r"^(/Users|/home)/[^/]+", "~", r["folder"])
+            facts = [place(r["node"]), "" if r["account"] == "shared" else r["account"], folder, r["about"]]
+            head = [[("b", r["name"])], [(style, f"{sign} {says}"), ("dim", " · " + " · ".join(x for x in facts if x))], rule]
+            entries = self.logs.get(r["key"], (None, None))[1]
+            if entries is None:
                 return head, [[("dim", "Reading the conversation…")]], None
-            if self.wrapped[0] != (id(text), room):
-                lines = []
-                for line in text.split("\n"):
-                    tone = "acc" if line.startswith("> ") else "dim" if line.startswith("  [") else ""
-                    lines += [[(tone, piece)] for piece in wrap(line, room)]
-                self.wrapped = ((id(text), room), lines)
+            if self.wrapped[0] != (id(entries), room):
+                self.wrapped = ((id(entries), room), talk(entries, min(room, 110)))
             return head, self.wrapped[1] or [[("dim", "Nothing said yet.")]], None
         if self.tab == NODES:
             facts = [("Address", r["host"]), ("Account", r["account"]), ("Folder", r["folder"]), ("State", r["doing"])]
@@ -816,7 +1015,7 @@ class App:
             lines = [[("dim", f"Shared with the group {r['group']}")]]
             for i, item in enumerate(self.setup["items"]):
                 on = item["name"] in r["shared"]
-                mark = ("pick", "›") if i == self.inside else ("", " ")
+                mark = ("accb", "›") if i == self.inside else ("", " ")
                 lines.append([mark, ("ok" if on else "dim", " [x] " if on else " [ ] "), ("b" if i == self.inside else "", item["name"].ljust(15)), ("dim", item["about"])])
             return head, lines, self.inside + 1 if self.inside >= 0 else None
         if self.tab == USAGE:
@@ -824,7 +1023,7 @@ class App:
             for name, used, about in r["bars"]:
                 size = max(10, min(40, room - 8))
                 full = round(size * min(used, 100) / 100)
-                lines += [[("", name[:1].upper() + name[1:])], [("bad" if used >= 100 else "wait" if used >= 75 else "ok", "█" * full), ("dim", "░" * (size - full)), ("", f" {used:3d}%")], [("dim", about)], []]
+                lines += [[("", name[:1].upper() + name[1:])], [("bad" if used >= 100 else "wait" if used >= 75 else "ok", "█" * full), ("line", "█" * (size - full)), ("", f" {used:3d}%")], [("dim", about)], []]
             return [[("b", r["name"])], [("dim", f"{r['command']} · {r['email']}")], rule], lines or [[("dim", p)] for p in wrap(r["said"], room)], None
         lines = []
         for kind, text in r["lines"]:
@@ -844,10 +1043,10 @@ class App:
             x += len(tab) + 2
         total = [("ok", f"● {n('working')} working  "), ("wait" if waiting else "dim", f"◐ {waiting} waiting for you ")]
         screen.append(spread(bar, total, w) if w >= 92 else fit(bar, w))
-        screen.append([("dim", "─" * w)])
+        screen.append([("line", "─" * w)])
 
         body, side = h - 8, w >= 90
-        left = w * 5 // 11 if side else w
+        left = max(40, min(64, w * 2 // 5)) if side else w
         tall = body if side else max(3, body // 2)
         lines = self.list_lines(left)
         chosen = [i for i, (_, row) in enumerate(lines) if row == self.sel[self.tab]]
@@ -858,7 +1057,7 @@ class App:
         for y, (parts, row) in enumerate(lines[top:top + tall]):
             parts = fit(parts, left)
             if row is not None:
-                spots.append((2 + y, 2 + y, 0, left - 1, ("row", row)))
+                spots.append((2 + y, 2 + y, 0, left - 1, ("finished",) if row == "finished" else ("row", row)))
                 if row == self.sel[self.tab]:
                     parts = [(f"{style} on", text) for style, text in parts]
             shown.append(parts)
@@ -882,9 +1081,9 @@ class App:
                 if i + 1 >= start and i + 1 < start + space:
                     spots.append((y, y, left + 1 if side else 0, w - 1, ("item", i)))
         if side:
-            screen += [a + [("dim", "│ ")] + b + [("", " ")] for a, b in zip(shown, detail)]
+            screen += [a + [("line", "│ ")] + b + [("", " ")] for a, b in zip(shown, detail)]
         else:
-            screen += shown + [[("dim", "─" * w)]] + [[("", " ")] + d + [("", " ")] for d in detail]
+            screen += shown + [[("line", "─" * w)]] + [[("", " ")] + d + [("", " ")] for d in detail]
 
         menu = self.menu()
         if self.question:
@@ -904,7 +1103,7 @@ class App:
             to += [("", "   "), ("accb" if reply else "dim", message)]
             spots.append((h - 4, h - 4, 5 + len(new), 4 + len(new) + width(message), ("mode", "reply")))
         if not reply:
-            to += [("dim", f"   model {self.model} · effort {self.effort}" + (f" · {self.folder}" if self.folder else ""))]
+            to += [("dim", "   " + " · ".join(x for x in ["" if self.model == "default" else self.model, "" if self.effort == "default" else f"{self.effort} effort", self.folder] if x))]
         inner = w - 4
         typed = self.line.replace("\n", "⏎")
         begin = 0
@@ -929,7 +1128,7 @@ class App:
             first = max(0, min(pick - size + 2, len(menu) - size))
             name = max(width(m[0]) for m in menu) + 3
             base = 2 + body - size
-            screen[base - 1] = [("dim", "─" * w)]
+            screen[base - 1] = [("line", "─" * w)]
             self.spots = [s for s in spots if s[1] < base - 1 or s[0] >= 2 + body]
             for y, (text, about, _) in enumerate(menu[first:first + size]):
                 on = " on" if first + y == pick else ""
@@ -939,17 +1138,26 @@ class App:
         return screen, cursor
 
 
-def paint(parts, light):
-    """Parts as text with colours. The chosen row gets a quiet background if the terminal said how bright it is."""
+def colour(name, light, behind=False, exact=EXACT):
+    """The code that sets a colour of the palette, for the letters or what is behind them."""
+    hexa, near = (LIGHT if light else DARK)[name]
+    return f"{48 if behind else 38};" + (f"2;{int(hexa[:2], 16)};{int(hexa[2:4], 16)};{int(hexa[4:], 16)}" if exact else f"5;{near}")
+
+
+def paint(parts, light, exact=EXACT):
+    """Parts as text with colours. Ends in the plain colours, so what is cleared after it has the screen's background."""
     out = []
-    back = {True: "48;5;253", False: "48;5;237", None: "7"}[light]
     for style, text in parts:
         on = style.endswith(" on")
-        code = SGR.get(style[:-3] if on else style, "")
-        if on:
-            code = back if light is None else f"{code};{back}".strip(";")
-        out.append(f"\x1b[{code}m{text}\x1b[0m" if code else text)
-    return "".join(out)
+        style = style[:-3] if on else style
+        if style == "tab":
+            front, back = "on", "acc"
+        else:
+            front = {"": "ink", "b": "ink", "accb": "acc", "dim": "soft" if on else "dim"}.get(style, style)
+            back = "pick" if on else "back"
+        out.append(f"\x1b[0;{'1;' if style in ('b', 'accb', 'tab') else ''}{colour(front, light, False, exact)};{colour(back, light, True, exact)}m{text}")
+    return "".join(out) + f"\x1b[0;{colour('ink', light, False, exact)};{colour('back', light, True, exact)}m"
+
 
 
 NAMED = {"[A": "up", "[B": "down", "[C": "right", "[D": "left", "[H": "home", "[F": "end", "[1~": "home", "[4~": "end", "[3~": "delete", "[5~": "pageup", "[6~": "pagedown",
@@ -1030,7 +1238,7 @@ class Terminal:
         self.drawn, self.mouse = [], self.app.mouse
 
     def leave(self):
-        self.put("\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l")
+        self.put("\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l")
         termios.tcsetattr(self.fd, termios.TCSADRAIN, self.before)
 
     def takeover(self, argv, pause):
@@ -1051,15 +1259,15 @@ class Terminal:
     def draw(self):
         size = shutil.get_terminal_size()
         w, h = size.columns, size.lines
-        out = ["\x1b[?2026h\x1b[?25l"]
-        if size != self.size:
-            self.size, self.drawn = size, []
+        out = ["\x1b[?2026h\x1b[?25l" + paint([], self.app.light)]
+        if (size, self.app.light) != self.size or not self.drawn:
+            self.size, self.drawn = (size, self.app.light), []
             out.append("\x1b[2J")
         if self.mouse != self.app.mouse:
             self.mouse = self.app.mouse
             out.append("\x1b[?1000h\x1b[?1006h" if self.mouse else "\x1b[?1006l\x1b[?1000l")
         if w < 50 or h < 16:
-            lines, cursor = ["This window is too small."[:w]], None
+            lines, cursor = [paint([("", "This window is too small."[:w])], self.app.light)], None
         else:
             parts, cursor = self.app.render(w, h)
             lines = [paint(p, self.app.light) for p in parts]
@@ -1069,7 +1277,7 @@ class Terminal:
         self.drawn = lines
         if cursor:
             out.append(f"\x1b[{cursor[0] + 1};{cursor[1] + 1}H\x1b[?25h")
-        self.put("".join(out) + "\x1b[?2026l")
+        self.put("".join(out) + "\x1b[0m\x1b[?2026l")
 
     def run(self):
         app, held, undecoded = self.app, "", b""

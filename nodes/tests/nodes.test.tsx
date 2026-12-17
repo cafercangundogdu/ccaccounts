@@ -1,5 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
+declare const setTimeout: (run: () => void, ms: number) => unknown
+
 const PANE = {
   plugin: 'nodes', component: 'Pane', requestId: 'nodes',
   props: { title: 'Nodes', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} },
@@ -128,4 +130,33 @@ test('SendMessage reaches agents on a node by their ID, and nobody else', async 
   expect(await send('someone', 'hello')).toContain('from the engine')
   expect(await send('abcdef99', 'hello')).toContain('from the engine')
   expect(sent()).toBe(2)
+})
+
+// A hook's own time is limited, and awaiting another hook's read spends it: each has to wait in a call of its own.
+test('subagents that wait for the same read wait in calls', { timeoutMs: 30000 }, async ($, on) => {
+  let reads = 0
+  let naps = 0
+  let started = 0
+  on('process.run', async (_, e) => {
+    const argv = [...e.argv]
+    if (argv[0] === 'sleep') naps += argv[1] === '0.5' ? 1 : 0
+    if (argv[0] === 'sleep' || argv[2] === 'agents') await new Promise<void>(resolve => setTimeout(resolve, 50))
+    if (argv[2] === 'agents') reads += 1
+    const rows = reads === 3 ? [] : [1, 2, 3].map(i => ({ node: 'office', id: `abc${i}`, name: 'x', state: reads > 25 ? 'done' : 'working', cwd: '/w', sessionId: `s${i}` }))
+    const stdout = argv[0] === 'sh' ? 'office|me@box|work|~/code\n' : argv[2] === 'agents' ? JSON.stringify(rows) : argv[2] === 'logs' ? 'REPORT' : argv[2] === 'run' ? `agent abc${++started}` : ''
+    return { value: { exitCode: 0, stdout, stderr: argv[2] === 'agents' && !rows.length ? '! office: no route' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('clock.now', () => ({ value: 5 }))
+  on('ui.status', () => ({ value: undefined }))
+  on('agent.list', () => ({ value: [1, 2, 3].map(i => ({ id: `a${i}`, description: 'x', type: 'nodes:office', status: 'running', kind: 'local_agent', taskStatus: 'running', label: '', startTime: 1, cwd: '/here', tokenCount: 0 })) }) as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const answers = await Promise.all([1, 2, 3].map(async i => {
+    await $.turn.start({ turnId: `t${i}`, text: `task ${i}`, agentId: `a${i}` })
+    let answer = ''
+    for await (const chunk of $.turn.step({ turnId: `t${i}`, index: 0, model: 'm', messageCount: 1, agentId: `a${i}` })) if (chunk.kind === 'text') answer += chunk.text
+    return answer
+  }))
+  for (const answer of answers) expect(answer).toContain('REPORT')
+  for (const answer of answers) expect(answer).toContain(': done')
+  expect(naps > 0).toBe(true)
 })
