@@ -194,7 +194,7 @@ for i in "a1 tool_use general-purpose" "a2 end_turn general-purpose" "a3 tool_us
 "$CA" node logs office agent-a1 --json | grep -q '"name":"Bash"' && ok || fail "node logs of a subagent"
 kill "$lost"; wait "$lost" 2>/dev/null || true
 "$CA" node agents office --subagents | grep -q 'left out' && fail "a session that ended is listed" || ok
-echo done > "$NH/state"; printf '1\n2\n3\n4\n5\n' > "$NH/away"
+echo "done" > "$NH/state"; printf '1\n2\n3\n4\n5\n' > "$NH/away"
 CCACCOUNTS_WAIT_PAUSE=0 "$CA" node wait office abc12345 > "$T/out" 2>&1; grep -q 'state: done' "$T/out" && grep -q 'all done' "$T/out" && ok || { cat "$T/out"; fail "node wait outlasts a lost connection"; }
 printf '1\n2\n3\n4\n5\n' > "$NH/away"
 if CCACCOUNTS_WAIT_PAUSE=0 CCACCOUNTS_WAIT_TRIES=2 "$CA" node wait office abc12345 > "$T/out" 2>&1; then fail "node wait without an end"; else grep -q 'may still be running' "$T/out" && ok || fail "node wait says that the agent may still run"; fi
