@@ -7,6 +7,8 @@
 - Waiting for agents on a node outlasts a lost connection: `node wait` keeps trying for about an hour, and the `nodes` plugin no longer reports agents as ended while they work (it happened after about two minutes with several at once).
 - `ccaccounts ui` shows the subagents at work inside a session under it, with their conversations (`node agents --subagents` for scripts).
 - `node agents` also shows a running session that Claude Code leaves out of its own list because the file it keeps about it is damaged.
+- `node run` in a git repository inside a trusted folder no longer stops at "Workspace not trusted": the trust of the folder above goes on to the repository (needs `jq` on that computer). Folders outside trusted ones still ask.
+- `nodes` plugin: a `nodes:NAME` subagent whose agent cannot start on the node fails at once with the reason, instead of ending after a second as if it had run.
 - A node where Claude Code does not start says so, instead of showing no agents.
 - The answer taken from an agent on a node is its whole report, also when a late notification made it say something after it.
 - `ccaccounts list --json` and `ccaccounts node check NAME`, for scripts.

@@ -160,3 +160,34 @@ test('subagents that wait for the same read wait in calls', { timeoutMs: 30000 }
   for (const answer of answers) expect(answer).toContain(': done')
   expect(naps > 0).toBe(true)
 })
+
+test('a subagent whose agent cannot start on the node is refused', async ($, on) => {
+  const ran: string[][] = []
+  on('process.run', (_, e) => {
+    const argv = [...e.argv]
+    ran.push(argv)
+    const isBad = argv[2] === 'run' && argv.includes('/untrusted')
+    const stdout = argv[2] === 'agents' ? JSON.stringify(ROWS) : argv[2] === 'logs' ? 'Which branch?' : argv[2] === 'run' ? 'Started on office: agent abc12345 (account work)' : ''
+    return { value: { exitCode: isBad ? 1 : 0, stdout: isBad ? '' : stdout, stderr: isBad ? 'Workspace not trusted' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('clock.now', () => ({ value: 5 }))
+  on('ui.status', () => ({ value: undefined }))
+  on('agent.list', () => ({ value: [{ id: 'a1', description: 'fix it', type: 'nodes:office', status: 'running', kind: 'local_agent', taskStatus: 'running', label: '', startTime: 1, cwd: '/here', tokenCount: 0 }] }) as never)
+  on('agent.spawn', () => ({ model: 'm', agentId: 'a1' }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const spawn = (prompt: string) => $.agent.spawn({ subagentType: 'nodes:office', prompt, description: 'fix it', parentModel: 'm', background: true, fork: false, cwd: '/here' } as never)
+
+  const refused = await spawn('dir: /untrusted\nFix it')
+  expect(refused.deny).toContain('Nothing started on office: Workspace not trusted')
+
+  const started = await spawn('Fix it')
+  expect(started.agentId).toBe('a1')
+  expect(ran.filter(argv => argv[2] === 'run').at(-1)).toEqual(['ccaccounts', 'node', 'run', 'office', '--name', 'fix it', '--dir', '/here', '--', 'Fix it'])
+  const runs = ran.filter(argv => argv[2] === 'run').length
+  await $.turn.start({ turnId: 't1', text: 'Fix it', agentId: 'a1' })
+  let answer = ''
+  for await (const chunk of $.turn.step({ turnId: 't1', index: 0, model: 'm', messageCount: 1, agentId: 'a1' })) if (chunk.kind === 'text') answer += chunk.text
+  expect(answer).toContain('Which branch?')
+  // The agent that started with the subagent answers: no second one.
+  expect(ran.filter(argv => argv[2] === 'run').length).toBe(runs)
+})

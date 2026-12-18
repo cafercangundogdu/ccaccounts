@@ -966,6 +966,14 @@ subagents() { for a in $(accts); do d="$(ls -d "$(cfg "$a")"/projects/*/"$1"/sub
     end="$(tail -c 4000000 "${d%/subagents}.jsonl" | grep -F "<task-id>${n#agent-}<" | jq -Rr "fromjson? | select(.type == \"queue-operation\") | .timestamp // empty" | tail -1)"
     row="$(tail -c 300000 "$f" | jq -cRn --arg id "$n" --arg parent "$1" --arg end "$end" --slurpfile meta "$m" "$2" 2>/dev/null)"; [ -n "$row" ] || continue
     printf "%s\n" "$row"; tail -c 300000 "$f" | sed "s/\"isSidechain\":true/\"isSidechain\":false/" | jq -cRn --arg id "$n" "$3" 2>/dev/null; done; }
+# Claude Code asks about a folder once, and a folder inside a trusted one needs no answer. A git repository inside it does,
+# and an agent that starts in the background cannot be asked: so the trust of the folder above goes on to the repository.
+trust() { command -v jq >/dev/null 2>&1 || return 0; if [ "$1" = main ]; then f="$HOME/.claude.json"; else f="$(cfg "$1")/.claude.json"; fi
+  p="$(git rev-parse --show-toplevel 2>/dev/null)" || return 0; [ -n "$p" ] && [ -f "$f" ] || return 0
+  if [ -L "$f" ]; then l="$(readlink "$f")"; case "$l" in /*) f="$l" ;; *) f="${f%/*}/$l" ;; esac; fi
+  jq -e --arg p "$p" ".projects as \$all | (\$all[\$p].hasTrustDialogAccepted != true)
+    and any(\$p | split(\"/\") | range(2; length) as \$i | .[:\$i] | join(\"/\"); \$all[.].hasTrustDialogAccepted == true)" "$f" >/dev/null 2>&1 || return 0
+  t="$f.ccaccounts.$$"; (umask 077; jq --arg p "$p" ".projects[\$p].hasTrustDialogAccepted = true" "$f" > "$t") && [ -s "$t" ] && mv "$t" "$f" || rm -f "$t"; }
 do="$1"; shift; ids=""
 case "$do" in
   check)
@@ -983,7 +991,7 @@ case "$do" in
     [ -n "$2" ] && [ -n "$jq" ] || exit 0
     for i in $(printf "%s\n" $ids | sort -u); do f="$(transcript "$i")" && tail -c 300000 "$f" | jq -cRn --arg id "$i" "$2" 2>/dev/null; done
     [ -z "$3" ] || for i in $(printf "%s\n" $live | sort -u); do subagents "$i" "$3" "$2"; done; exit 0 ;;
-  run) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" --bg "$@" </dev/null ;;
+  run) a="$1"; need "$a"; go "$2"; trust "$a"; shift 2; cl "$a" --bg "$@" </dev/null ;;
   ask) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" -p "$@" </dev/null ;;
   open) a="$1"; need "$a"; go "$2"; shift 2; cl "$a" "$@" ;;
   receive) need "$1"; go "$2"; p="$(pwd -P)"; t="$(cfg "$1")/projects/$(printf "%s" "$p" | tr -c "A-Za-z0-9" "-")"

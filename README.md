@@ -193,7 +193,7 @@ To see the agents inside Claude Code (a live `/nodes` pane, a status line count,
 - The node needs: SSH with a key (no password prompt), Claude Code, and the account signed in. ccaccounts itself is only needed there for accounts other than `main`. `node agents` and `node logs` need `jq` on this computer.
 - `node run` starts a Claude Code background session on the node, so it goes on when SSH disconnects. On Linux, run `loginctl enable-linger` there once so logging out never ends it. A reboot does end it.
 - Agents work on the node's files, with the node's settings and permission mode, and use the plan of the account they run as.
-- Claude Code asks once whether you trust a folder: `ccaccounts node open NAME --dir FOLDER`, accept, then `node run` works there. `node ask` (`claude -p`) does not ask, so use it only in folders you trust.
+- Claude Code asks once whether you trust a folder: `ccaccounts node open NAME --dir FOLDER`, accept, then `node run` works there and in every folder inside it. A git repository inside a trusted folder is trusted with it. `node ask` (`claude -p`) does not ask, so use it only in folders you trust.
 - `node send` copies the conversation, not the files it worked on: have the same project on the node, and name its folder with `--dir`.
 - Nodes are kept in `~/.config/ccaccounts/nodes`.
 

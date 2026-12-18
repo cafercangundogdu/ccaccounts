@@ -223,6 +223,12 @@ code = os.waitpid(pid, 0)[1]
 sys.exit(0 if asked and code == 0 and seen.rstrip().endswith(b"\x1b[?1049l") else f"asked={asked} code={code} {seen[-600:]!r}")
 P
 PROMPT="it's \"q\" \$HOME; touch pwned ğ"
+# A repository inside a trusted folder is trusted with it; one outside is left alone.
+mkdir -p "$NH/trusted/repo/deep" "$NH/other/repo"; git -C "$NH/trusted/repo" init -q; git -C "$NH/other/repo" init -q
+TR="$(cd "$NH/trusted" && pwd -P)"; OT="$(cd "$NH/other" && pwd -P)"
+jq -n --arg t "$TR" '{keep: 1, projects: {($t): {hasTrustDialogAccepted: true, x: 2}}}' > "$NH/.claude.json"; chmod 600 "$NH/.claude.json"
+"$CA" node run office --dir "$TR/repo/deep" x > /dev/null 2>&1; "$CA" node run office --dir "$OT/repo" x > /dev/null 2>&1
+[ "$(jq -c --arg t "$TR" --arg o "$OT" '[.keep, .projects[$t].x, .projects[$t + "/repo"].hasTrustDialogAccepted, (.projects | has($o + "/repo")), (.projects | length)]' "$NH/.claude.json")" = '[1,2,true,false,2]' ] && ok || { cat "$NH/.claude.json"; fail "trust goes on to a repository inside a trusted folder only"; }
 "$CA" node run office --name job --effort low "$PROMPT" > "$T/out" 2>&1; grep -q 'agent abc12345' "$T/out" && ok || fail "node run reports the agent"
 grep -qF "[$PROMPT]" "$NH/ran" && grep -qF -- "[--effort]" "$NH/ran" && grep -q 'DIR=.*/work dir$' "$NH/ran" && [ ! -e "$NH/work dir/pwned" ] && ok || fail "the prompt reaches the node unchanged"
 [ "$("$CA" node ask office "$PROMPT")" = "ANSWER $PROMPT" ] && ok || fail "node ask prints the answer"

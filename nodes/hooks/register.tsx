@@ -189,7 +189,9 @@ const PROMPT = 'You stand in for an agent on another computer that the nodes plu
 const about = (node: string) =>
   `Runs a task on the user's other computer "${node}", as a full Claude Code agent there with that computer's files, tools and processor. Use when the user wants work done on ${node}; start several at once for parallel work. It sees nothing of this conversation and none of this computer's files: uncommitted changes here are not there. The model parameter applies. The prompt may start with lines "dir: FOLDER" (default: the same project folder there, if it exists) and "effort: low|medium|high|xhigh|max"; write them only if the user asked for them or the task needs them. To go on with it or to steer it while it works, send it a message.`
 
-type Wanted = { node: string; prompt: string; model?: string; name: string }
+type Wanted = { node: string; prompt: string; model?: string; name: string; id?: string }
+// Where this session works: the folder a subagent's agent starts in on the node, if it is there too.
+let home: string | undefined
 const wanted: Wanted[] = []
 const texts = new Map<string, string>()
 // Subagents stopped here; one may still be starting its agent there.
@@ -234,28 +236,40 @@ const parse = (prompt: string) => {
   return { dir: set.dir, model: set.model, effort: set.effort?.toLowerCase(), task: rest }
 }
 
-// Starts the agent on the node, or gives the one this subagent already has its next task.
-const hand = async ($: EngineInterface, agentId: string, node: string, prompt: string): Promise<{ id: string } | { problem: string }> => {
-  const job = (await read($, jobs))[agentId]
-  const at = wanted.findIndex(one => one.node === node && one.prompt === prompt)
-  const want = at < 0 ? undefined : wanted.splice(at, 1)[0]
-  const { dir, model: named, effort: level, task: text } = parse(prompt)
-  const chosen = want?.model ?? named
+// Starts an agent on the node for a task.
+const begin = async ($: EngineInterface, want: Wanted, here: string | undefined): Promise<{ id: string } | { problem: string }> => {
+  const { dir, model: named, effort: level, task: text } = parse(want.prompt)
+  const chosen = want.model ?? named
   if (level && !EFFORTS.slice(1).includes(level)) return { problem: `no effort "${level}" (${EFFORTS.slice(1).join(', ')})` }
-  const here = (await $.agent.list()).find(one => one.id === agentId)?.cwd
   const run = (folder?: string) =>
     ssh($, [
-      'run', node, '--name', cut(line(want?.name || text), 40),
+      'run', want.node, '--name', cut(line(want.name || text), 40),
       ...(folder ? ['--dir', folder] : []),
       ...(chosen ? ['--model', chosen] : []),
       ...(level ? ['--effort', level] : []),
       '--', text,
     ])
-  let ran = job ? await ssh($, ['continue', node, job.id, '--', prompt]) : await run(dir ?? here)
+  let ran = await run(dir ?? here)
   // The same folder is only a guess: without it there, the node's own folder.
-  if (!job && !ran.ok && !dir && here && /no folder|trust/.test(ran.err)) ran = await run()
+  if (!ran.ok && !dir && here && /no folder|trust/.test(ran.err)) ran = await run()
   const id = /agent ([A-Za-z0-9]+)/.exec(ran.out)?.[1]
-  if (!ran.ok || !id) return { problem: line(ran.err) || 'it did not start' }
+  return ran.ok && id ? { id } : { problem: line(ran.err) || 'it did not start' }
+}
+
+// The agent on the node for this subagent: the one started with it, the one it has (with its next task), or a new one.
+const hand = async ($: EngineInterface, agentId: string, node: string, prompt: string): Promise<{ id: string } | { problem: string }> => {
+  const job = (await read($, jobs))[agentId]
+  const at = wanted.findIndex(one => one.node === node && one.prompt === prompt)
+  const want = at < 0 ? undefined : wanted.splice(at, 1)[0]
+  let got: { id: string } | { problem: string }
+  if (want?.id) got = { id: want.id }
+  else if (job) {
+    const ran = await ssh($, ['continue', node, job.id, '--', prompt])
+    const id = /agent ([A-Za-z0-9]+)/.exec(ran.out)?.[1]
+    got = ran.ok && id ? { id } : { problem: line(ran.err) || 'it did not start' }
+  } else got = await begin($, want ?? { node, prompt, name: '' }, (await $.agent.list()).find(one => one.id === agentId)?.cwd)
+  if ('problem' in got) return got
+  const { id } = got
   if (stopped.has(agentId)) {
     await ssh($, ['stop', node, id])
     return { problem: 'stopped' }
@@ -331,6 +345,7 @@ const start = async ($: EngineInterface, node: string) => {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    home = e.cwd
     const started = await next(e)
     await $.command.register({ name: 'nodes', description: 'Agents on this computer and on your nodes, live in a pane (ctrl+x n)', immediate: true })
     for (const { name } of await listNodes($)) {
@@ -357,11 +372,28 @@ export const register: Register = on => {
     return started
   })
 
+  // The agent on the node starts before the subagent here does: one that cannot start is refused, not reported as ended.
   on('agent.spawn', async ($, e, next) => {
-    if (e.subagentType.startsWith('nodes:') && !e.resume) {
-      wanted.push({ node: e.subagentType.slice(6), prompt: e.prompt, name: e.description, ...(e.model ? { model: e.model } : {}) })
+    if (!e.subagentType.startsWith('nodes:') || e.resume) return next(e)
+    const want: Wanted = { node: e.subagentType.slice(6), prompt: e.prompt, name: e.description, ...(e.model ? { model: e.model } : {}) }
+    const began = await begin($, want, e.cwd ?? home)
+    if ('problem' in began) return { deny: `Nothing started on ${want.node}: ${began.problem}` }
+    want.id = began.id
+    wanted.push(want)
+    const drop = () => {
+      const at = wanted.indexOf(want)
+      if (at < 0) return
+      wanted.splice(at, 1)
+      void ssh($, ['stop', want.node, began.id])
     }
-    return next(e)
+    try {
+      const started = await next(e)
+      if (started.deny !== undefined) drop()
+      return started
+    } catch (error) {
+      drop()
+      throw error
+    }
   })
 
   on('turn.start', ($, e, next) => {
